@@ -1,0 +1,102 @@
+# EVM Security Toolkit
+
+A deterministic Solidity project and deployed-EVM inspection toolkit. The current
+workflows compile discovered Solidity sources with an explicitly selected
+`solc`, build a serializable contract inventory, or collect read-only account
+observations from an HTTP JSON-RPC endpoint. There are no compiler downloads,
+project-script execution, transaction signing, or transaction broadcasting.
+
+## Requirements
+
+- Rust toolchain compatible with the workspace manifest.
+- A locally available `solc` executable for compilation.
+- An HTTP(S) EVM JSON-RPC endpoint for deployed inspection.
+- `anvil` is only needed to run the local EVM integration test; tests do not
+  connect to public RPC endpoints.
+
+## Commands
+
+Compile and inventory a project using the exact compiler executable supplied:
+
+```sh
+cargo run -p cli -- scan ./my-protocol --solc /path/to/solc
+cargo run -p cli -- scan ./my-protocol \
+  --solc /path/to/solc \
+  --solc-version '=0.8.24' \
+  --optimizer \
+  --optimizer-runs 200 \
+  --evm-version shanghai
+```
+
+`--solc-version` is an optional semantic-version requirement. The selected
+compiler's reported version is recorded; a mismatch fails instead of selecting
+another compiler. Scan emits JSON containing project and compiler diagnostics,
+the compilation status, settings, and (only when compilation succeeds) the
+normalized inventory. A discovery error or compilation failure results in a
+non-zero exit status.
+
+Inspect an address at the latest block, or at a selected block number:
+
+```sh
+cargo run -p cli -- inspect \
+  --rpc-url "$ETH_RPC_URL" --chain-id 1 --address 0x...
+
+cargo run -p cli -- inspect \
+  --chain-id 1 --address 0x... --block 21000000 \
+  --storage-slot 0x...
+```
+
+`--rpc-url` can be omitted when `ETH_RPC_URL` is set. Chain ID is required and
+verified before inspection. The output is JSON and records the resolved block
+number and hash. Balance, nonce, code, and storage reads are pinned to that
+block hash. ERC-1967 implementation, admin, and beacon slots are included by
+default as raw storage observations; use `--no-erc1967-slots` to disable them.
+No proxy classification is performed. A zero-balance, zero-nonce, empty-code
+account is reported as undetermined without a proof mechanism; a supplied
+address is not assumed to be a deployed contract.
+
+## Project and compiler behavior
+
+The public `project::discover_project` API discovers generic Solidity trees,
+Foundry projects, and conventional Hardhat and Truffle layouts. Foundry
+`foundry.toml` parsing reads the default profile's `src`, `libs`, and
+`remappings`, with `src` and `lib` defaults. JavaScript and TypeScript
+Hardhat/Truffle configurations are never evaluated: discovery uses
+`contracts/`, no custom remappings, and reports that static-configuration
+limitation. Import paths and dependency graphs are represented with
+project-relative paths normalized to `/`; the project root is a canonical
+absolute path. Discovery bounds traversal and file sizes and does not follow
+symlinks outside allowed roots.
+
+`compiler::Solc` accepts the owned project model and sends Standard JSON to the
+configured executable over stdin. It requests AST, ABI, metadata, creation and
+runtime bytecode, source maps, link references, storage layout, and supported
+immutable references. Outputs unsupported by older `solc` versions are
+reported as informational diagnostics. Compiler warnings remain warnings;
+missing required output or artifacts makes compilation unsuccessful. The
+complete parsed Standard JSON output is retained so unmodeled compiler fields
+are not silently discarded. The subprocess has a timeout and bounded input and
+output. It does not invoke a shell or discover/download a compiler.
+
+`compiler::build_inventory` creates serializable inventory types from successful
+compilation output. Contract identities are based on normalized source path and
+contract name. Bytecode is normalized to lowercase hex without a `0x` prefix;
+Keccak hashes are only produced for complete hex bytecode. Relationships carry
+their source evidence and remain unestablished when the compiler output does
+not establish a target.
+
+The `evm::Inspector` library API accepts an explicit HTTP(S) URL, optional
+expected chain ID, request timeout, address, block selection, and requested
+storage slots. It does not contain signing or state-changing calls. RPC errors
+are typed and do not include the endpoint URL in their display text.
+
+## Verification
+
+Run the workspace quality gates from the repository root:
+
+```sh
+cargo check --workspace
+cargo test --workspace
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+```

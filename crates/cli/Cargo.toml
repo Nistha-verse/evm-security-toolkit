@@ -1,0 +1,18 @@
+[package]
+name = "cli"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+clap.workspace = true
+compiler = { path = "../compiler" }
+evm = { path = "../evm" }
+evm-core = { path = "../core" }
+project = { path = "../project" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[[bin]]
+name = "evm-toolkit"
+path = "src/main.rs"

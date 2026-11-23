@@ -10,20 +10,21 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use alloy::eips::{BlockId, BlockNumberOrTag};
-use alloy::primitives::{Address, U256, keccak256};
+use alloy::primitives::{Address, Bytes, U256, keccak256};
 use alloy::providers::{Provider, ProviderBuilder};
+use alloy::rpc::types::TransactionRequest;
 use evm_core::{
-    AccountExistence, AccountObservation, BlockReference, DeployedContractObservation,
-    StorageObservationOrigin, StorageSlotObservation,
+    AccountExistence, AccountObservation, AddressCodeObservation, BlockReference,
+    DeployedContractObservation, EIP1967_ADMIN_SLOT, EIP1967_BEACON_SLOT,
+    EIP1967_IMPLEMENTATION_SLOT, Eip1967TargetObservations, ReadOnlyCallFailure,
+    ReadOnlyCallObservation, ReadOnlyCallResult, StorageObservationOrigin, StorageSlotObservation,
 };
 use thiserror::Error;
 use url::Url;
 
 const MAX_STORAGE_SLOTS: usize = 128;
-const ERC1967_IMPLEMENTATION: &str =
-    "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
-const ERC1967_ADMIN: &str = "0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103";
-const ERC1967_BEACON: &str = "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50";
+const MAX_PROXY_TARGETS: usize = 64;
+const BEACON_IMPLEMENTATION_SELECTOR: [u8; 4] = [0x5c, 0x60, 0xda, 0x1b];
 
 #[derive(Debug, Clone)]
 pub struct InspectionConfig {
@@ -99,6 +100,14 @@ pub enum InspectionError {
     BlockUnavailable,
     #[error("block response omitted its number or hash")]
     IncompleteBlockResponse,
+    #[error("the inspection observation is not pinned to a block number and hash")]
+    UnpinnedObservation,
+    #[error("the supplied block number does not match the block hash")]
+    ObservationBlockMismatch,
+    #[error("the RPC chain ID does not match the supplied observation")]
+    ObservationChainMismatch { observed: u64, actual: u64 },
+    #[error("requested {requested} proxy targets, exceeding the limit of {maximum}")]
+    TooManyProxyTargets { requested: usize, maximum: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -230,6 +239,206 @@ impl Inspector {
             storage,
         })
     }
+
+    /// Acquires candidate-account code and beacon `implementation()` call
+    /// observations at the block already recorded in `proxy`.
+    pub async fn inspect_eip1967_targets(
+        &self,
+        proxy: &DeployedContractObservation,
+        address_targets: &[String],
+        beacon_targets: &[String],
+    ) -> Result<Eip1967TargetObservations, InspectionError> {
+        let block_number = proxy
+            .block
+            .number
+            .ok_or(InspectionError::UnpinnedObservation)?;
+        let block_hash = proxy
+            .block
+            .hash
+            .as_deref()
+            .ok_or(InspectionError::UnpinnedObservation)?;
+        let block_hash = alloy::primitives::B256::from_str(block_hash)
+            .map_err(|_| InspectionError::UnpinnedObservation)?;
+
+        let mut requested_targets = address_targets.to_vec();
+        requested_targets.extend_from_slice(beacon_targets);
+        let address_targets = unique_validated_addresses(&requested_targets)?;
+        if address_targets.len() > MAX_PROXY_TARGETS {
+            return Err(InspectionError::TooManyProxyTargets {
+                requested: address_targets.len(),
+                maximum: MAX_PROXY_TARGETS,
+            });
+        }
+        let beacon_targets = unique_validated_addresses(beacon_targets)?;
+
+        let url = Url::parse(&self.config.rpc_url).map_err(|_| InspectionError::InvalidRpcUrl)?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(InspectionError::InvalidRpcUrl);
+        }
+        if url.host_str().is_none() {
+            return Err(InspectionError::RpcUrlMissingHost);
+        }
+        let provider = ProviderBuilder::new()
+            .disable_recommended_fillers()
+            .connect_http(url);
+        let actual_chain_id = rpc(&self.config, "eth_chainId", provider.get_chain_id()).await?;
+        if let Some(expected) = self.config.expected_chain_id
+            && expected != actual_chain_id
+        {
+            return Err(InspectionError::ChainIdMismatch {
+                expected,
+                actual: actual_chain_id,
+            });
+        }
+        if proxy.chain_id != actual_chain_id {
+            return Err(InspectionError::ObservationChainMismatch {
+                observed: proxy.chain_id,
+                actual: actual_chain_id,
+            });
+        }
+        let observed_block = rpc(
+            &self.config,
+            "eth_getBlockByHash",
+            provider.get_block_by_hash(block_hash).into_future(),
+        )
+        .await?
+        .ok_or(InspectionError::BlockUnavailable)?;
+        if observed_block.number() != block_number || observed_block.hash() != block_hash {
+            return Err(InspectionError::ObservationBlockMismatch);
+        }
+
+        let block_reference = BlockReference {
+            number: Some(block_number),
+            hash: Some(block_hash.to_string()),
+        };
+        let block_id = BlockId::hash_canonical(block_hash);
+        let mut address_code = Vec::with_capacity(address_targets.len());
+        for address in address_targets {
+            let code = rpc(
+                &self.config,
+                "eth_getCode",
+                provider
+                    .get_code_at(address)
+                    .block_id(block_id)
+                    .into_future(),
+            )
+            .await?;
+            let code_exists = !code.is_empty();
+            address_code.push(AddressCodeObservation {
+                chain_id: actual_chain_id,
+                address: address.to_string(),
+                block: block_reference.clone(),
+                runtime_bytecode: format!("0x{}", hex::encode(&code)),
+                runtime_bytecode_keccak256: code_exists.then(|| format!("{:#x}", keccak256(&code))),
+                code_exists,
+                rpc_method: "eth_getCode".to_owned(),
+            });
+        }
+
+        let mut beacon_implementation_calls = Vec::with_capacity(beacon_targets.len());
+        for beacon in beacon_targets {
+            let beacon_has_code = address_code.iter().any(|observation| {
+                observation
+                    .address
+                    .eq_ignore_ascii_case(&beacon.to_string())
+                    && observation.code_exists
+            });
+            if !beacon_has_code {
+                continue;
+            }
+            let request = TransactionRequest::default()
+                .to(beacon)
+                .input(Bytes::from(BEACON_IMPLEMENTATION_SELECTOR.to_vec()).into());
+            let result = match tokio::time::timeout(
+                self.config.request_timeout,
+                provider.call(request).block(block_id),
+            )
+            .await
+            {
+                Ok(Ok(return_data)) => ReadOnlyCallResult::Returned {
+                    return_data: format!("0x{}", hex::encode(return_data)),
+                },
+                Ok(Err(_)) => ReadOnlyCallResult::Failed {
+                    reason: ReadOnlyCallFailure::RpcOrExecutionError,
+                },
+                Err(_) => ReadOnlyCallResult::Failed {
+                    reason: ReadOnlyCallFailure::TimedOut,
+                },
+            };
+            beacon_implementation_calls.push(ReadOnlyCallObservation {
+                chain_id: actual_chain_id,
+                to: beacon.to_string(),
+                block: block_reference.clone(),
+                input: format!("0x{}", hex::encode(BEACON_IMPLEMENTATION_SELECTOR)),
+                result,
+                rpc_method: "eth_call".to_owned(),
+            });
+        }
+        for call in &beacon_implementation_calls {
+            let ReadOnlyCallResult::Returned { return_data } = &call.result else {
+                continue;
+            };
+            let Some(address) = decode_canonical_nonzero_address(return_data) else {
+                continue;
+            };
+            if address_code.iter().any(|observation| {
+                observation
+                    .address
+                    .eq_ignore_ascii_case(&address.to_string())
+            }) {
+                continue;
+            }
+            let code = rpc(
+                &self.config,
+                "eth_getCode",
+                provider
+                    .get_code_at(address)
+                    .block_id(block_id)
+                    .into_future(),
+            )
+            .await?;
+            let code_exists = !code.is_empty();
+            address_code.push(AddressCodeObservation {
+                chain_id: actual_chain_id,
+                address: address.to_string(),
+                block: block_reference.clone(),
+                runtime_bytecode: format!("0x{}", hex::encode(&code)),
+                runtime_bytecode_keccak256: code_exists.then(|| format!("{:#x}", keccak256(&code))),
+                code_exists,
+                rpc_method: "eth_getCode".to_owned(),
+            });
+        }
+        Ok(Eip1967TargetObservations {
+            chain_id: actual_chain_id,
+            block: block_reference,
+            address_code,
+            beacon_implementation_calls,
+        })
+    }
+}
+
+fn unique_validated_addresses(addresses: &[String]) -> Result<Vec<Address>, InspectionError> {
+    let mut parsed = addresses
+        .iter()
+        .map(|address| Address::from_str(address).map_err(|_| InspectionError::InvalidAddress))
+        .collect::<Result<Vec<_>, _>>()?;
+    parsed.sort_unstable();
+    parsed.dedup();
+    Ok(parsed)
+}
+
+fn decode_canonical_nonzero_address(word: &str) -> Option<Address> {
+    let digits = word
+        .strip_prefix("0x")
+        .or_else(|| word.strip_prefix("0X"))?;
+    if digits.len() != 64 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    if digits[..24].bytes().any(|byte| byte != b'0') {
+        return None;
+    }
+    let address = Address::from_str(&format!("0x{}", &digits[24..])).ok()?;
+    (!address.is_zero()).then_some(address)
 }
 
 async fn rpc<T, E, F>(
@@ -260,11 +469,17 @@ fn collect_storage_slots(
     if request.include_erc1967_slots {
         for (slot, origin) in [
             (
-                ERC1967_IMPLEMENTATION,
+                EIP1967_IMPLEMENTATION_SLOT,
                 StorageObservationOrigin::Erc1967ImplementationSlot,
             ),
-            (ERC1967_ADMIN, StorageObservationOrigin::Erc1967AdminSlot),
-            (ERC1967_BEACON, StorageObservationOrigin::Erc1967BeaconSlot),
+            (
+                EIP1967_ADMIN_SLOT,
+                StorageObservationOrigin::Erc1967AdminSlot,
+            ),
+            (
+                EIP1967_BEACON_SLOT,
+                StorageObservationOrigin::Erc1967BeaconSlot,
+            ),
         ] {
             let (normalized, key) = normalize_slot(slot)?;
             slots.entry(normalized).or_insert((key, origin));
@@ -401,6 +616,17 @@ mod tests {
             .expect("test contract address");
         let eoa_address = AlloyAddress::from_str("0x0000000000000000000000000000000000002000")
             .expect("test EOA address");
+        let implementation_address =
+            AlloyAddress::from_str("0x0000000000000000000000000000000000004000")
+                .expect("test implementation address");
+        let beacon_address = AlloyAddress::from_str("0x0000000000000000000000000000000000005000")
+            .expect("test beacon address");
+        let reverting_beacon = AlloyAddress::from_str("0x0000000000000000000000000000000000008000")
+            .expect("test reverting beacon address");
+        let malformed_beacon = AlloyAddress::from_str("0x0000000000000000000000000000000000009000")
+            .expect("test malformed beacon address");
+        let no_code_beacon = AlloyAddress::from_str("0x0000000000000000000000000000000000007000")
+            .expect("test empty beacon address");
         provider
             .anvil_set_balance(eoa_address, U256::from(1))
             .await
@@ -414,9 +640,41 @@ mod tests {
             .await
             .expect("set local test balance");
         provider
+            .anvil_set_code(implementation_address, Bytes::from(vec![0x60, 0x00]))
+            .await
+            .expect("set local implementation code");
+        let mut beacon_code = vec![0x7f];
+        beacon_code.extend_from_slice(encode_storage_address(implementation_address).as_slice());
+        beacon_code.extend_from_slice(&[0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
+        provider
+            .anvil_set_code(beacon_address, Bytes::from(beacon_code))
+            .await
+            .expect("set beacon implementation() code");
+        provider
+            .anvil_set_code(reverting_beacon, Bytes::from(vec![0xfe]))
+            .await
+            .expect("set reverting beacon code");
+        provider
+            .anvil_set_code(
+                malformed_beacon,
+                Bytes::from(vec![
+                    0x60, 0x01, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3,
+                ]),
+            )
+            .await
+            .expect("set malformed beacon return code");
+        provider
             .anvil_set_storage_at(contract_address, U256::from(1), B256::with_last_byte(0x2a))
             .await
             .expect("set local test storage");
+        provider
+            .anvil_set_storage_at(
+                contract_address,
+                storage_slot_key(EIP1967_BEACON_SLOT),
+                encode_storage_address(beacon_address),
+            )
+            .await
+            .expect("set EIP-1967 beacon slot");
         let inspector = Inspector::new(config);
         let mut request = InspectionRequest::new(contract_address.to_string());
         request.block = BlockSelection::Latest;
@@ -445,6 +703,77 @@ mod tests {
                 && slot.value
                     == "0x000000000000000000000000000000000000000000000000000000000000002a"
         }));
+        let related = inspector
+            .inspect_eip1967_targets(
+                &result,
+                &[beacon_address.to_string()],
+                &[beacon_address.to_string()],
+            )
+            .await
+            .expect("inspect EIP-1967 target accounts at pinned block");
+        assert_eq!(related.chain_id, result.chain_id);
+        assert_eq!(related.block, result.block);
+        assert!(related.address_code.iter().any(|observation| {
+            observation.address == implementation_address.to_string()
+                && observation.code_exists
+                && observation.block == result.block
+        }));
+        assert!(related.beacon_implementation_calls.iter().any(|call| {
+            call.to == beacon_address.to_string()
+                && call.block == result.block
+                && matches!(
+                    &call.result,
+                    ReadOnlyCallResult::Returned { return_data }
+                        if return_data == &format!("0x{}", hex::encode(encode_storage_address(implementation_address)))
+                )
+        }));
+        let reverting = inspector
+            .inspect_eip1967_targets(
+                &result,
+                &[reverting_beacon.to_string()],
+                &[reverting_beacon.to_string()],
+            )
+            .await
+            .expect("observe reverting beacon call");
+        assert!(matches!(
+            reverting.beacon_implementation_calls[0].result,
+            ReadOnlyCallResult::Failed {
+                reason: ReadOnlyCallFailure::RpcOrExecutionError
+            }
+        ));
+        let malformed = inspector
+            .inspect_eip1967_targets(
+                &result,
+                &[malformed_beacon.to_string()],
+                &[malformed_beacon.to_string()],
+            )
+            .await
+            .expect("observe malformed beacon return");
+        assert!(matches!(
+                &malformed.beacon_implementation_calls[0].result,
+                ReadOnlyCallResult::Returned { return_data } if return_data == "0x01"
+        ));
+        let empty_beacon = inspector
+            .inspect_eip1967_targets(
+                &result,
+                &[no_code_beacon.to_string()],
+                &[no_code_beacon.to_string()],
+            )
+            .await
+            .expect("observe empty beacon without calling it");
+        assert!(empty_beacon.beacon_implementation_calls.is_empty());
+        let mut inconsistent_block = result.clone();
+        inconsistent_block.block.number = inconsistent_block.block.number.map(|number| number + 1);
+        assert!(matches!(
+            inspector
+                .inspect_eip1967_targets(
+                    &inconsistent_block,
+                    &[beacon_address.to_string()],
+                    &[beacon_address.to_string()],
+                )
+                .await,
+            Err(InspectionError::ObservationBlockMismatch)
+        ));
         let eoa = inspector
             .inspect(&InspectionRequest::new(eoa_address.to_string()))
             .await
@@ -524,6 +853,17 @@ mod tests {
             std::io::ErrorKind::NotFound,
             "anvil not found",
         ))
+    }
+
+    fn storage_slot_key(slot: &str) -> U256 {
+        let bytes = hex::decode(slot.trim_start_matches("0x")).expect("slot hex");
+        U256::from_be_slice(&bytes)
+    }
+
+    fn encode_storage_address(address: alloy::primitives::Address) -> alloy::primitives::B256 {
+        let mut word = [0; 32];
+        word[12..].copy_from_slice(address.as_slice());
+        alloy::primitives::B256::from(word)
     }
 
     #[tokio::test]

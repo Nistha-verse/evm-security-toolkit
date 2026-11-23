@@ -260,7 +260,10 @@ fn parse_remapping(value: &str) -> Option<Remapping> {
     if prefix.is_empty() || target.is_empty() {
         return None;
     }
-    let normalized_target = normalize_config_path(target)?;
+    let mut normalized_target = normalize_config_path(target)?;
+    if target.ends_with('/') && !normalized_target.ends_with('/') {
+        normalized_target.push('/');
+    }
     Some(Remapping {
         context,
         prefix: prefix.to_owned(),

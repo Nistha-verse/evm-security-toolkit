@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 clap.workspace = true
 compiler = { path = "../compiler" }
+engine = { path = "../engine" }
 evm = { path = "../evm" }
 evm-core = { path = "../core" }
 project = { path = "../project" }

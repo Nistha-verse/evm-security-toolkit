@@ -55,6 +55,46 @@ No proxy classification is performed. A zero-balance, zero-nonce, empty-code
 account is reported as undetermined without a proof mechanism; a supplied
 address is not assumed to be a deployed contract.
 
+Reconstruct EIP-1967 relationship candidates at one pinned block:
+
+```sh
+cargo run -p cli -- analyze \
+  --rpc-url "$ETH_RPC_URL" --chain-id 1 --address 0x...
+
+cargo run -p cli -- analyze \
+  --chain-id 1 --address 0x... --block 21000000
+```
+
+The JSON result contains the source address, chain and block reference,
+relationships, evidence references, confidence, validation status, coverage,
+and diagnostics. The command reads the implementation, beacon, and admin
+EIP-1967 slots, checks code at non-zero implementation/beacon addresses, and
+calls a code-bearing beacon's `implementation()` function read-only at the same
+block. Beacon-returned implementation code is also queried at that pinned
+block. Related code and call observations are discarded by the engine if their
+chain or block differs from the original inspection.
+
+## EIP-1967 reconstruction limits
+
+[EIP-1967](https://eips.ethereum.org/EIPS/eip-1967) assigns well-known storage
+slots for an implementation, an upgrade admin, and a beacon. An implementation
+slot may identify code that a proxy intends to use; a beacon's
+`implementation()` read may identify another candidate. The admin slot records
+an address value only. This toolkit does not establish that it has upgrade
+authority.
+
+Proxy dispatch commonly uses `DELEGATECALL`: implementation code executes
+while reading and writing the proxy's storage context, and observes the proxy
+as `address(this)`. This workflow does not execute or symbolically analyze the
+proxy's dispatch code. A non-zero slot plus code at its target is therefore an
+evidence-supported candidate, not proof that the source address delegates to
+that target, that the target is compatible, or that the proxy is operational.
+Beacon calls can fail or return malformed data, and those outcomes remain
+unresolved diagnostics rather than successful relationships. Zero or missing
+slots are not evidence that an address is not a proxy. Simultaneously non-zero
+implementation and beacon slots are reported as conflicting without choosing
+one.
+
 ## Project and compiler behavior
 
 The public `project::discover_project` API discovers generic Solidity trees,

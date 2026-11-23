@@ -1291,6 +1291,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "compiler",
+ "engine",
  "evm",
  "evm-core",
  "project",
@@ -1734,6 +1735,10 @@ dependencies = [
 [[package]]
 name = "engine"
 version = "0.1.0"
+dependencies = [
+ "evm-core",
+ "serde",
+]
 
 [[package]]
 name = "enum-ordinalize"

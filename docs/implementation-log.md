@@ -142,4 +142,9 @@ results are recorded in the milestone reports.
 - Tests cover runtime, storage, relationship, build-verification, and
   storage-layout changes; missing evidence and observations; malformed
   layouts; invalid and duplicate layout inputs; and chain/block constraints.
-- Commit and final validation results: pending.
+- Validation passed: `cargo check --workspace`, `cargo test --workspace`
+  (132 tests passed), `cargo fmt --all -- --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings`, and
+  `git diff --check`. One parallel test run hit a transient compiler-test
+  `Broken pipe`; the isolated test and a subsequent full suite both passed.
+- Commit: `4ee8a18` (`Compare protocol snapshots and assess upgrade changes`).

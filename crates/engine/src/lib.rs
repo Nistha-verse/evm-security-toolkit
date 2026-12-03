@@ -3,6 +3,7 @@
 mod bytecode;
 mod cfg;
 mod eip1967;
+mod stack;
 
 pub use bytecode::{
     DecodeError, EvmFork, Instruction, Opcode, OpcodeAvailability, OpcodeMetadata, decode,
@@ -16,4 +17,9 @@ pub use eip1967::{
     ProxyAnalysis, ProxyDiagnostic, ProxyDiagnosticCode, ProxyRelationship, ProxyRelationshipKind,
     ProxyRelationshipStatus, decode_eip1967_address, eip1967_beacon_addresses,
     eip1967_target_addresses, reconstruct_eip1967,
+};
+pub use stack::{
+    AbstractValue, BlockStackState, EvmWord, InstructionStackState, StackAnalysis, StackEffect,
+    StackHeight, StackIssue, StackIssueKind, StorageSpace, SymbolicValue, analyze_stack,
+    stack_effect,
 };

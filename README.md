@@ -120,6 +120,14 @@ JUMPDEST blocks that may be reached through one are marked unknown rather than
 unreachable. This CFG is not stack-aware and does not establish concrete
 execution paths.
 
+The `engine::analyze_stack` API follows stack heights and abstract values over
+the CFG. It checks stack underflow and the 1024-item limit, joins differing
+values to unknown, and reports inconsistent merge heights. It folds a limited,
+explicit set of 256-bit operations and tracks symbolic caller/address,
+calldata, memory, balance, and storage-load values. Other operations remain
+unknown. This is a conservative foundation, not complete EVM symbolic
+execution; it does not infer concrete memory effects or prove call behavior.
+
 ## Project and compiler behavior
 
 The public `project::discover_project` API discovers generic Solidity trees,

@@ -25,3 +25,19 @@ results are recorded in the milestone reports.
 - Reachability distinguishes known graph paths, statically unreachable blocks,
   and JUMPDEST blocks whose reachability is uncertain because of a dynamic
   jump. This analysis does not yet model stack values or prove runtime paths.
+- Commit: `4b61143` (`Build basic block control-flow graph`).
+
+### Stage 3 — Stack modelling and data-flow foundation
+
+- Added fork-aware stack effects for every opcode recognized by the decoder,
+  underflow and 1024-item overflow checks, block stack states, and explicit
+  inconsistent-height diagnostics.
+- Added 256-bit wrapping constant propagation for selected arithmetic,
+  equality, zero-test, and bitwise operations. Unsupported calculations
+  conservatively produce unknown values.
+- Tracked symbolic caller, origin, contract address, calldata, memory,
+  persistent/transient storage, balance, and call-result values. Joins keep a
+  value only when all incoming paths agree.
+- Confirmed `SUB` operand ordering against a local Anvil execution:
+  `PUSH1 2; PUSH1 3; SUB` returns `1`. Stack analysis still does not establish
+  runtime behavior or resolve complex dynamic jumps.

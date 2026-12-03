@@ -50,6 +50,10 @@ pub enum SymbolicValue {
     StorageLoad {
         space: StorageSpace,
         slot: Option<EvmWord>,
+        pc: usize,
+    },
+    AddressExtraction {
+        value: Box<AbstractValue>,
     },
     MappingStorageSlot {
         key: Box<AbstractValue>,
@@ -679,6 +683,7 @@ fn result_value(
                 }
                 AbstractValue::Constant(EvmWord { bytes })
             }
+            _ if byte == 0x16 => address_extraction(args).unwrap_or(AbstractValue::Unknown),
             _ => AbstractValue::Unknown,
         },
         0x19 => match constant(0) {
@@ -710,11 +715,13 @@ fn result_value(
         0x54 => AbstractValue::Symbolic(SymbolicValue::StorageLoad {
             space: StorageSpace::Persistent,
             slot: constant(0),
+            pc,
         }),
         0x58 => AbstractValue::Constant(EvmWord::from_u64(pc as u64)),
         0x5c => AbstractValue::Symbolic(SymbolicValue::StorageLoad {
             space: StorageSpace::Transient,
             slot: constant(0),
+            pc,
         }),
         0xf0 => AbstractValue::Symbolic(SymbolicValue::CreatedAddress {
             scheme: CreationScheme::Create,
@@ -726,6 +733,29 @@ fn result_value(
         }),
         0xf1 | 0xf2 | 0xf4 | 0xfa => AbstractValue::Symbolic(SymbolicValue::ExternalCallResult),
         _ => AbstractValue::Unknown,
+    }
+}
+
+fn address_extraction(args: &[AbstractValue]) -> Option<AbstractValue> {
+    let address_mask = |value: &AbstractValue| {
+        let AbstractValue::Constant(mask) = value else {
+            return false;
+        };
+        mask.bytes[..12].iter().all(|byte| *byte == 0)
+            && mask.bytes[12..].iter().all(|byte| *byte == 0xff)
+    };
+    match (args.first()?, args.get(1)?) {
+        (value, mask) if address_mask(mask) && matches!(value, AbstractValue::Symbolic(_)) => {
+            Some(AbstractValue::Symbolic(SymbolicValue::AddressExtraction {
+                value: Box::new(value.clone()),
+            }))
+        }
+        (mask, value) if address_mask(mask) && matches!(value, AbstractValue::Symbolic(_)) => {
+            Some(AbstractValue::Symbolic(SymbolicValue::AddressExtraction {
+                value: Box::new(value.clone()),
+            }))
+        }
+        _ => None,
     }
 }
 

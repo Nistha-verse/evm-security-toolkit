@@ -121,6 +121,7 @@ fn address_and_storage_loads_remain_symbolic_with_known_slots() {
             AbstractValue::Symbolic(SymbolicValue::StorageLoad {
                 space: StorageSpace::Persistent,
                 slot: Some(EvmWord::from_u64(9)),
+                pc: 2,
             }),
             AbstractValue::Symbolic(SymbolicValue::MessageCaller),
         ]

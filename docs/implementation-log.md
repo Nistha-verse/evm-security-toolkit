@@ -41,6 +41,7 @@ results are recorded in the milestone reports.
 - Confirmed `SUB` operand ordering against a local Anvil execution:
   `PUSH1 2; PUSH1 3; SUB` returns `1`. Stack analysis still does not establish
   runtime behavior or resolve complex dynamic jumps.
+- Commit: `944883e` (`Implement stack data-flow analysis`).
 
 ### Stage 4 — Storage and call analysis
 
@@ -55,3 +56,22 @@ results are recorded in the milestone reports.
   unresolved targets and creation results remain symbolic.
 - These records distinguish opcode presence and CFG reachability from actual
   execution. They do not establish call success, write effects, or exploitability.
+- Commit: `47d6fcc` (`Analyze storage accesses and external calls`).
+
+### Stage 5 — Proxy execution reconstruction
+
+- Added `analyze_proxy_execution` without changing the observation-only
+  `reconstruct_eip1967` API. It analyzes the supplied runtime bytecode for the
+  requested fork and combines pinned observations with stack dataflow.
+- A direct implementation dispatch candidate is emitted only when a
+  persistent EIP-1967 implementation-slot load is the DELEGATECALL target.
+  The result records both PCs, the observed slot target where valid, evidence
+  references, confidence, and unresolved limitations.
+- Beacon-slot calls are reported as unresolved unless the selector and
+  returned-value-to-DELEGATECALL chain are proven; direct delegation to a
+  beacon slot is not presented as standard beacon dispatch.
+- Conflicting or malformed observations, unreachable calls, dynamic control
+  flow, and unknown targets remain explicit. This remains static analysis,
+  not EVM execution or general symbolic execution. Account code identity and
+  pinned slot observations are correlated only when their identity, block,
+  code-existence data, and any supplied runtime code hash are consistent.

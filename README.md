@@ -143,6 +143,21 @@ observations and static operand inferences: a CFG path does not prove runtime
 execution, and a call opcode does not establish that a call succeeds or is
 exploitable.
 
+The `engine::analyze_proxy_execution` API adds a bytecode-backed layer to the
+observation-based EIP-1967 reconstruction. It records reachable and unresolved
+storage loads, and emits an implementation-dispatch candidate only when the
+abstract value loaded from the EIP-1967 implementation slot flows to a
+DELEGATECALL target. It correlates that path with the observed slot value at
+the same chain and pinned block. A beacon-slot call remains unresolved unless
+the `implementation()` selector and a link from its returned address to a
+DELEGATECALL can be established; the current model does not infer that link.
+Conflicting slot observations are retained, and dynamic jumps or unknown
+targets remain unresolved. Chain slot values are not correlated to bytecode
+when the account identity, block pinning, or code-existence observation is
+inconsistent, or when an optional observed runtime hash disagrees. Static CFG
+and stack evidence do not prove a path executes, and symbolic execution is
+explicitly marked unavailable.
+
 ## Project and compiler behavior
 
 The public `project::discover_project` API discovers generic Solidity trees,

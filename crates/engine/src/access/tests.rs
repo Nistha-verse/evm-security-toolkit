@@ -32,6 +32,7 @@ fn records_persistent_load_and_store_slots_and_values() {
         Some(AbstractValue::Symbolic(SymbolicValue::StorageLoad {
             space: StorageSpace::Persistent,
             slot: Some(EvmWord::from_u64(7)),
+            pc: 2,
         }))
     );
 }
@@ -197,6 +198,7 @@ fn propagates_a_storage_loaded_proxy_target_into_delegatecall() {
             slot: Some(EvmWord {
                 bytes: implementation_slot,
             }),
+            pc: 41,
         })
     );
 }

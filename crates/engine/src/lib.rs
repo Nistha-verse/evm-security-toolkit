@@ -1,10 +1,15 @@
 //! Deterministic analysis over already acquired, serializable EVM observations.
 
+mod access;
 mod bytecode;
 mod cfg;
 mod eip1967;
 mod stack;
 
+pub use access::{
+    CallKind, CallOpcodeObservation, CallTarget, CreationKind, CreationOpcodeObservation,
+    StorageCallAnalysis, StorageOpcodeObservation, StorageOperation, analyze_storage_and_calls,
+};
 pub use bytecode::{
     DecodeError, EvmFork, Instruction, Opcode, OpcodeAvailability, OpcodeMetadata, decode,
     decode_hex, opcode_metadata,
@@ -19,7 +24,7 @@ pub use eip1967::{
     eip1967_target_addresses, reconstruct_eip1967,
 };
 pub use stack::{
-    AbstractValue, BlockStackState, EvmWord, InstructionStackState, StackAnalysis, StackEffect,
-    StackHeight, StackIssue, StackIssueKind, StorageSpace, SymbolicValue, analyze_stack,
-    stack_effect,
+    AbstractValue, BlockStackState, CreationScheme, EvmWord, InstructionStackState, StackAnalysis,
+    StackEffect, StackHeight, StackIssue, StackIssueKind, StorageSpace, SymbolicValue,
+    analyze_stack, stack_effect,
 };

@@ -6,21 +6,31 @@ use crate::bytecode::{Instruction, OpcodeAvailability};
 use crate::cfg::{BlockReachability, ControlFlowEdge, ControlFlowEdgeKind, ControlFlowGraph};
 
 mod effects;
+mod memory;
 #[cfg(test)]
 mod tests;
 mod word;
 
 pub use self::effects::{StackEffect, stack_effect};
+use self::memory::{memory_word, word_to_usize, write_memory};
 pub use self::word::EvmWord;
 use self::word::{add_words, sub_words, word_from_bytes};
 
 const MAX_STACK_HEIGHT: usize = 1024;
+const MAX_TRACKED_MEMORY_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StorageSpace {
     Persistent,
     Transient,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CreationScheme {
+    Create,
+    Create2,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,11 +51,29 @@ pub enum SymbolicValue {
         space: StorageSpace,
         slot: Option<EvmWord>,
     },
+    MappingStorageSlot {
+        key: Box<AbstractValue>,
+        base_slot: EvmWord,
+        derived_slot: Option<EvmWord>,
+    },
+    WordArrayBaseSlot {
+        base_slot: EvmWord,
+        derived_slot: EvmWord,
+    },
+    WordArrayElementSlot {
+        base_slot: EvmWord,
+        array_base_slot: Option<EvmWord>,
+        index: Box<AbstractValue>,
+        derived_slot: Option<EvmWord>,
+    },
     MemoryLoad {
         offset: Option<EvmWord>,
     },
     ExternalCallResult,
-    CreatedAddress,
+    CreatedAddress {
+        scheme: CreationScheme,
+        salt: Option<Box<AbstractValue>>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +102,9 @@ pub enum StackIssueKind {
     UnavailableOpcode,
     ExceptionalOpcode,
     UnsupportedOpcode,
+    UnknownMemoryOffset,
+    MemoryTrackingLimit,
+    UnsupportedMemoryWrite,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -89,6 +120,8 @@ pub struct InstructionStackState {
     pub pc: usize,
     pub before: StackHeight,
     pub after: Option<StackHeight>,
+    pub before_values: Option<Vec<AbstractValue>>,
+    pub after_values: Option<Vec<AbstractValue>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +145,8 @@ pub struct StackAnalysis {
 struct StackState {
     height: StackHeight,
     values: Vec<AbstractValue>,
+    memory: BTreeMap<usize, AbstractValue>,
+    memory_complete: bool,
 }
 
 struct Simulation {
@@ -163,6 +198,8 @@ pub fn analyze_stack(graph: &ControlFlowGraph) -> StackAnalysis {
         StackState {
             height: StackHeight::Known(0),
             values: Vec::new(),
+            memory: BTreeMap::new(),
+            memory_complete: true,
         },
     )]);
     let mut pending = VecDeque::from([entry_pc]);
@@ -290,6 +327,7 @@ fn propagate_state(
 }
 
 fn merge_states(existing: &StackState, incoming: &StackState) -> (StackState, bool) {
+    let (memory, memory_complete) = merge_memory(existing, incoming);
     match (existing.height, incoming.height) {
         (StackHeight::Known(left), StackHeight::Known(right)) if left == right => {
             let values = existing
@@ -302,6 +340,8 @@ fn merge_states(existing: &StackState, incoming: &StackState) -> (StackState, bo
                 StackState {
                     height: StackHeight::Known(left),
                     values,
+                    memory,
+                    memory_complete,
                 },
                 false,
             )
@@ -310,6 +350,8 @@ fn merge_states(existing: &StackState, incoming: &StackState) -> (StackState, bo
             StackState {
                 height: StackHeight::Unknown,
                 values: Vec::new(),
+                memory,
+                memory_complete,
             },
             left != right,
         ),
@@ -317,10 +359,43 @@ fn merge_states(existing: &StackState, incoming: &StackState) -> (StackState, bo
             StackState {
                 height: StackHeight::Unknown,
                 values: Vec::new(),
+                memory,
+                memory_complete,
             },
             false,
         ),
     }
+}
+
+fn merge_memory(left: &StackState, right: &StackState) -> (BTreeMap<usize, AbstractValue>, bool) {
+    let complete = left.memory_complete && right.memory_complete;
+    let keys: BTreeSet<usize> = left
+        .memory
+        .keys()
+        .chain(right.memory.keys())
+        .copied()
+        .collect();
+    let memory = keys
+        .into_iter()
+        .map(|offset| {
+            let left_value = left.memory.get(&offset).cloned().unwrap_or({
+                if left.memory_complete {
+                    AbstractValue::Constant(EvmWord::ZERO)
+                } else {
+                    AbstractValue::Unknown
+                }
+            });
+            let right_value = right.memory.get(&offset).cloned().unwrap_or({
+                if right.memory_complete {
+                    AbstractValue::Constant(EvmWord::ZERO)
+                } else {
+                    AbstractValue::Unknown
+                }
+            });
+            (offset, merge_values(&left_value, &right_value))
+        })
+        .collect();
+    (memory, complete)
 }
 
 fn merge_values(left: &AbstractValue, right: &AbstractValue) -> AbstractValue {
@@ -352,6 +427,8 @@ fn simulate_block(block: &crate::cfg::BasicBlock, input: &StackState) -> Simulat
                     pc: instruction.pc,
                     before: StackHeight::Unknown,
                     after: Some(StackHeight::Unknown),
+                    before_values: None,
+                    after_values: None,
                 }),
         );
         return Simulation {
@@ -363,6 +440,7 @@ fn simulate_block(block: &crate::cfg::BasicBlock, input: &StackState) -> Simulat
 
     for instruction in &block.instructions {
         let before = state.height;
+        let before_values = Some(state.values.clone());
         if instruction.availability == OpcodeAvailability::Undefined {
             issues.insert(StackIssue {
                 pc: instruction.pc,
@@ -374,6 +452,8 @@ fn simulate_block(block: &crate::cfg::BasicBlock, input: &StackState) -> Simulat
                 pc: instruction.pc,
                 before,
                 after: None,
+                before_values,
+                after_values: None,
             });
             return Simulation {
                 output: None,
@@ -392,6 +472,8 @@ fn simulate_block(block: &crate::cfg::BasicBlock, input: &StackState) -> Simulat
                 pc: instruction.pc,
                 before,
                 after: None,
+                before_values,
+                after_values: None,
             });
             return Simulation {
                 output: None,
@@ -410,6 +492,8 @@ fn simulate_block(block: &crate::cfg::BasicBlock, input: &StackState) -> Simulat
                 pc: instruction.pc,
                 before,
                 after: None,
+                before_values,
+                after_values: None,
             });
             return Simulation {
                 output: None,
@@ -429,6 +513,8 @@ fn simulate_block(block: &crate::cfg::BasicBlock, input: &StackState) -> Simulat
                 pc: instruction.pc,
                 before,
                 after: None,
+                before_values,
+                after_values: None,
             });
             return Simulation {
                 output: None,
@@ -448,6 +534,8 @@ fn simulate_block(block: &crate::cfg::BasicBlock, input: &StackState) -> Simulat
                 pc: instruction.pc,
                 before,
                 after: None,
+                before_values,
+                after_values: None,
             });
             return Simulation {
                 output: None,
@@ -467,6 +555,8 @@ fn simulate_block(block: &crate::cfg::BasicBlock, input: &StackState) -> Simulat
                 pc: instruction.pc,
                 before,
                 after: None,
+                before_values,
+                after_values: None,
             });
             return Simulation {
                 output: None,
@@ -474,12 +564,14 @@ fn simulate_block(block: &crate::cfg::BasicBlock, input: &StackState) -> Simulat
                 issues,
             };
         }
-        apply_instruction(instruction, effect, &mut state.values);
+        apply_instruction(instruction, effect, &mut state, &mut issues);
         state.height = StackHeight::Known(state.values.len());
         instructions.push(InstructionStackState {
             pc: instruction.pc,
             before,
             after: Some(state.height),
+            before_values,
+            after_values: Some(state.values.clone()),
         });
     }
 
@@ -493,53 +585,71 @@ fn simulate_block(block: &crate::cfg::BasicBlock, input: &StackState) -> Simulat
 fn apply_instruction(
     instruction: &Instruction,
     effect: StackEffect,
-    stack: &mut Vec<AbstractValue>,
+    state: &mut StackState,
+    issues: &mut BTreeSet<StackIssue>,
 ) {
     let byte = instruction.byte();
     let pc = instruction.pc;
     match byte {
-        0x5f => stack.push(AbstractValue::Constant(EvmWord::ZERO)),
+        0x5f => state.values.push(AbstractValue::Constant(EvmWord::ZERO)),
         0x60..=0x7f => {
-            stack.push(AbstractValue::Constant(word_from_bytes(
+            state.values.push(AbstractValue::Constant(word_from_bytes(
                 &instruction.immediate_data,
             )));
         }
         0x80..=0x8f => {
             let depth = usize::from(byte - 0x7f);
-            let value = stack[stack.len() - depth].clone();
-            stack.push(value);
+            let value = state.values[state.values.len() - depth].clone();
+            state.values.push(value);
         }
         0x90..=0x9f => {
             let depth = usize::from(byte - 0x8f);
-            let top = stack.len() - 1;
-            stack.swap(top, top - depth);
+            let top = state.values.len() - 1;
+            state.values.swap(top, top - depth);
         }
         _ => {
             let mut args = Vec::with_capacity(effect.pops);
             for _ in 0..effect.pops {
-                if let Some(value) = stack.pop() {
+                if let Some(value) = state.values.pop() {
                     args.push(value);
                 }
             }
+            if matches!(byte, 0x52 | 0x53) {
+                write_memory(pc, byte, &args, state, issues);
+            }
             if effect.pushes == 1 {
-                stack.push(result_value(byte, pc, &args));
+                state.values.push(result_value(
+                    byte,
+                    pc,
+                    &args,
+                    &state.memory,
+                    state.memory_complete,
+                ));
             } else {
-                stack.extend((0..effect.pushes).map(|_| AbstractValue::Unknown));
+                state
+                    .values
+                    .extend((0..effect.pushes).map(|_| AbstractValue::Unknown));
             }
         }
     }
 }
 
-fn result_value(byte: u8, pc: usize, args: &[AbstractValue]) -> AbstractValue {
+fn result_value(
+    byte: u8,
+    pc: usize,
+    args: &[AbstractValue],
+    memory: &BTreeMap<usize, AbstractValue>,
+    memory_complete: bool,
+) -> AbstractValue {
     let constant = |index: usize| match args.get(index) {
         Some(AbstractValue::Constant(value)) => Some(*value),
         _ => None,
     };
     match byte {
-        0x01 => match (constant(0), constant(1)) {
+        0x01 => array_element_add(args).unwrap_or_else(|| match (constant(0), constant(1)) {
             (Some(left), Some(right)) => AbstractValue::Constant(add_words(left, right)),
             _ => AbstractValue::Unknown,
-        },
+        }),
         0x03 => match (constant(0), constant(1)) {
             (Some(top), Some(next)) => AbstractValue::Constant(sub_words(top, next)),
             _ => AbstractValue::Unknown,
@@ -577,6 +687,7 @@ fn result_value(byte: u8, pc: usize, args: &[AbstractValue]) -> AbstractValue {
             }),
             None => AbstractValue::Unknown,
         },
+        0x20 => keccak_result(args, memory, memory_complete),
         0x30 => AbstractValue::Symbolic(SymbolicValue::ContractAddress),
         0x31 => AbstractValue::Symbolic(SymbolicValue::BalanceLoad {
             address: constant(0),
@@ -588,9 +699,14 @@ fn result_value(byte: u8, pc: usize, args: &[AbstractValue]) -> AbstractValue {
             offset: constant(0),
         }),
         0x40..=0x4a => AbstractValue::Symbolic(SymbolicValue::Environment),
-        0x51 => AbstractValue::Symbolic(SymbolicValue::MemoryLoad {
-            offset: constant(0),
-        }),
+        0x51 => constant(0).and_then(word_to_usize).map_or_else(
+            || {
+                AbstractValue::Symbolic(SymbolicValue::MemoryLoad {
+                    offset: constant(0),
+                })
+            },
+            |offset| memory_word(offset, memory, memory_complete),
+        ),
         0x54 => AbstractValue::Symbolic(SymbolicValue::StorageLoad {
             space: StorageSpace::Persistent,
             slot: constant(0),
@@ -600,8 +716,138 @@ fn result_value(byte: u8, pc: usize, args: &[AbstractValue]) -> AbstractValue {
             space: StorageSpace::Transient,
             slot: constant(0),
         }),
-        0xf0 | 0xf5 => AbstractValue::Symbolic(SymbolicValue::CreatedAddress),
+        0xf0 => AbstractValue::Symbolic(SymbolicValue::CreatedAddress {
+            scheme: CreationScheme::Create,
+            salt: None,
+        }),
+        0xf5 => AbstractValue::Symbolic(SymbolicValue::CreatedAddress {
+            scheme: CreationScheme::Create2,
+            salt: args.get(3).cloned().map(Box::new),
+        }),
         0xf1 | 0xf2 | 0xf4 | 0xfa => AbstractValue::Symbolic(SymbolicValue::ExternalCallResult),
         _ => AbstractValue::Unknown,
     }
+}
+
+fn array_element_add(args: &[AbstractValue]) -> Option<AbstractValue> {
+    let (base_slot, array_base_slot, index) = match (args.first()?, args.get(1)?) {
+        (
+            AbstractValue::Symbolic(SymbolicValue::WordArrayBaseSlot {
+                base_slot,
+                derived_slot,
+            }),
+            index,
+        )
+        | (
+            index,
+            AbstractValue::Symbolic(SymbolicValue::WordArrayBaseSlot {
+                base_slot,
+                derived_slot,
+            }),
+        ) => (*base_slot, *derived_slot, index),
+        _ => return None,
+    };
+    let index = index.clone();
+    let derived_slot =
+        abstract_value_as_word(&index).map(|index| add_words(array_base_slot, index));
+    Some(AbstractValue::Symbolic(
+        SymbolicValue::WordArrayElementSlot {
+            base_slot,
+            array_base_slot: Some(array_base_slot),
+            index: Box::new(index),
+            derived_slot,
+        },
+    ))
+}
+
+fn keccak_result(
+    args: &[AbstractValue],
+    memory: &BTreeMap<usize, AbstractValue>,
+    memory_complete: bool,
+) -> AbstractValue {
+    use sha3::{Digest, Keccak256};
+
+    let (Some(offset), Some(size)) = (
+        args.first().and_then(abstract_value_as_usize),
+        args.get(1).and_then(abstract_value_as_usize),
+    ) else {
+        return AbstractValue::Unknown;
+    };
+    if size == 0 {
+        return AbstractValue::Constant(EvmWord {
+            bytes: Keccak256::digest([]).into(),
+        });
+    }
+    if !matches!(size, 32 | 64) {
+        return AbstractValue::Unknown;
+    }
+    let first = memory_word(offset, memory, memory_complete);
+    let second = if size == 64 {
+        let Some(second_offset) = offset.checked_add(32) else {
+            return AbstractValue::Unknown;
+        };
+        Some(memory_word(second_offset, memory, memory_complete))
+    } else {
+        None
+    };
+    let first_word = abstract_value_as_word(&first);
+    let second_word = second.as_ref().and_then(abstract_value_as_word);
+    if size == 32
+        && let Some(base_slot) = resolved_storage_word(&first)
+    {
+        let derived_slot = keccak_words(&[base_slot]);
+        return AbstractValue::Symbolic(SymbolicValue::WordArrayBaseSlot {
+            base_slot,
+            derived_slot,
+        });
+    }
+    if size == 64
+        && let Some(base_slot) = second.as_ref().and_then(resolved_storage_word)
+    {
+        let derived_slot = resolved_storage_word(&first).map(|key| keccak_words(&[key, base_slot]));
+        return AbstractValue::Symbolic(SymbolicValue::MappingStorageSlot {
+            key: Box::new(first),
+            base_slot,
+            derived_slot,
+        });
+    }
+    match (first_word, second_word) {
+        (Some(first), Some(second)) => AbstractValue::Constant(keccak_words(&[first, second])),
+        (Some(first), None) if size == 32 => AbstractValue::Constant(keccak_words(&[first])),
+        _ => AbstractValue::Unknown,
+    }
+}
+
+fn keccak_words(words: &[EvmWord]) -> EvmWord {
+    use sha3::{Digest, Keccak256};
+
+    let bytes = words.iter().flat_map(|word| word.bytes).collect::<Vec<_>>();
+    EvmWord {
+        bytes: Keccak256::digest(bytes).into(),
+    }
+}
+
+fn abstract_value_as_word(value: &AbstractValue) -> Option<EvmWord> {
+    match value {
+        AbstractValue::Constant(word) => Some(*word),
+        _ => None,
+    }
+}
+
+fn resolved_storage_word(value: &AbstractValue) -> Option<EvmWord> {
+    match value {
+        AbstractValue::Constant(word) => Some(*word),
+        AbstractValue::Symbolic(SymbolicValue::MappingStorageSlot { derived_slot, .. })
+        | AbstractValue::Symbolic(SymbolicValue::WordArrayElementSlot { derived_slot, .. }) => {
+            *derived_slot
+        }
+        AbstractValue::Symbolic(SymbolicValue::WordArrayBaseSlot { derived_slot, .. }) => {
+            Some(*derived_slot)
+        }
+        AbstractValue::Symbolic(_) | AbstractValue::Unknown => None,
+    }
+}
+
+fn abstract_value_as_usize(value: &AbstractValue) -> Option<usize> {
+    abstract_value_as_word(value).and_then(word_to_usize)
 }

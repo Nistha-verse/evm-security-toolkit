@@ -41,3 +41,17 @@ results are recorded in the milestone reports.
 - Confirmed `SUB` operand ordering against a local Anvil execution:
   `PUSH1 2; PUSH1 3; SUB` returns `1`. Stack analysis still does not establish
   runtime behavior or resolve complex dynamic jumps.
+
+### Stage 4 — Storage and call analysis
+
+- Added storage opcode observations for persistent and transient storage,
+  retaining known slots and stored values and flagging invalid stack operands.
+- Added conservative memory tracking, bounded to 32 KiB, for full-word MSTORE
+  operations and constant-size Keccak preimages. It recognizes formulas
+  matching word-key mapping and word-indexed dynamic-array layouts; packed
+  arrays and dynamic `bytes`/`string` keys remain unresolved.
+- Added CALL, CALLCODE, DELEGATECALL, STATICCALL, CREATE, and CREATE2 operand
+  observations. Constant call targets are reduced to EVM's low 160-bit address;
+  unresolved targets and creation results remain symbolic.
+- These records distinguish opcode presence and CFG reachability from actual
+  execution. They do not establish call success, write effects, or exploitability.

@@ -128,6 +128,21 @@ calldata, memory, balance, and storage-load values. Other operations remain
 unknown. This is a conservative foundation, not complete EVM symbolic
 execution; it does not infer concrete memory effects or prove call behavior.
 
+The `engine::analyze_storage_and_calls` API combines the CFG and stack
+propagation to report SLOAD/SSTORE and transient-storage opcode operands,
+CALL/CALLCODE/DELEGATECALL/STATICCALL targets and arguments, and CREATE/CREATE2
+inputs. Constant call destinations are converted to their low 160-bit address;
+other targets remain abstract. The bounded memory model tracks at most 32 KiB
+of exact 32-byte MSTORE values and recognizes formulas matching word-key
+Solidity mappings and word-indexed dynamic arrays when their Keccak preimages
+are established. It cannot infer source-level types, so it does not classify
+packed-array layouts or dynamic `bytes`/`string` mapping keys. Unsupported
+memory patterns, unknown offsets, and non-constant inputs remain unresolved
+and are surfaced through abstract values or stack issues. These are bytecode
+observations and static operand inferences: a CFG path does not prove runtime
+execution, and a call opcode does not establish that a call succeeds or is
+exploitable.
+
 ## Project and compiler behavior
 
 The public `project::discover_project` API discovers generic Solidity trees,

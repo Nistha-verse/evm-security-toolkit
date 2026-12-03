@@ -169,4 +169,4 @@ results are recorded in the milestone reports.
   (137 tests), `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets -- -D warnings`, and
   `git diff --check`.
-- Commit: pending.
+- Commit: `f251690` (`Reconstruct trust and authority relationships`).

@@ -33,6 +33,9 @@ pub struct CompilationUnit {
 pub struct InventorySource {
     /// Project-relative source path normalized with `/` separators.
     pub path: String,
+    /// Keccak-256 of the UTF-8 source contents, when available.
+    #[serde(default)]
+    pub content_keccak256: Option<String>,
     pub source_id: Option<u64>,
     pub ast: Option<Value>,
 }

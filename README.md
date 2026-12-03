@@ -36,6 +36,30 @@ the compilation status, settings, and (only when compilation succeeds) the
 normalized inventory. A discovery error or compilation failure results in a
 non-zero exit status.
 
+## Runtime bytecode and build verification
+
+The compiler API records a Keccak-256 commitment to each source's UTF-8 bytes;
+these commitments are included in compilation-unit identity alongside the
+compiler version, settings, paths, and remappings. This prevents two projects
+with identical paths but different source contents from sharing a build
+identity.
+
+`verify_runtime_bytecode` compares an observed account with compiler runtime
+output. Hash and exact-bytecode comparisons use the complete byte sequence,
+including Solidity's metadata tail; normalization is limited to hexadecimal
+case and an optional `0x` prefix. A separate template comparison may mask only
+compiler-reported library-link and immutable-reference ranges. A template
+match is not an exact runtime identity, and unresolved library or immutable
+bytes make the overall build-equivalence assessment inconclusive.
+
+`verify_reproducible_compilation` invokes the configured compiler again and
+compares source commitments, compiler settings and version, and compiler
+outputs. `assess_audited_build_equivalence` combines that result with exact
+runtime comparison. A match means the observed runtime exactly equals the
+reproducibly compiled artifact associated with the supplied inventory. The API
+does not authenticate that inventory's audit provenance, establish who
+compiled it, or claim equivalence when dynamic bytecode regions remain.
+
 Inspect an address at the latest block, or at a selected block number:
 
 ```sh

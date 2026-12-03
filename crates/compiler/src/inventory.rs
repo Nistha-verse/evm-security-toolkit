@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use evm_core::{
     BytecodeArtifact, CompilationUnit, ContractIdentity, ContractInventory, ContractSourceLocation,
@@ -60,6 +60,19 @@ pub fn build_inventory(
         .collect();
     source_paths.sort();
     source_paths.dedup();
+    let source_hashes: BTreeMap<String, String> = project
+        .sources
+        .iter()
+        .map(|source| {
+            (
+                source.path.clone(),
+                format!(
+                    "0x{}",
+                    hex::encode(Keccak256::digest(source.content.as_bytes()))
+                ),
+            )
+        })
+        .collect();
     let remappings: Vec<String> = project
         .config
         .remappings
@@ -80,6 +93,7 @@ pub fn build_inventory(
         compilation.optimizer_runs,
         compilation.evm_version.as_deref(),
         &remappings,
+        &source_hashes,
     );
     let compilation_unit = CompilationUnit {
         id: unit_id.clone(),
@@ -92,6 +106,7 @@ pub fn build_inventory(
             let compiled = compilation.output.sources.get(path);
             InventorySource {
                 path: path.clone(),
+                content_keccak256: source_hashes.get(path).cloned(),
                 source_id: compiled.and_then(|source| source.id),
                 ast: compiled.and_then(|source| source.ast.clone()),
             }
@@ -218,6 +233,7 @@ fn deterministic_unit_id(
     optimizer_runs: u32,
     evm_version: Option<&str>,
     remappings: &[String],
+    source_hashes: &BTreeMap<String, String>,
 ) -> String {
     let mut input = compiler_version.as_bytes().to_vec();
     input.push(0);
@@ -231,6 +247,10 @@ fn deterministic_unit_id(
     input.push(0);
     for source in source_paths {
         input.extend_from_slice(source.as_bytes());
+        input.push(0);
+        if let Some(content_hash) = source_hashes.get(source) {
+            input.extend_from_slice(content_hash.as_bytes());
+        }
         input.push(0);
     }
     for remapping in remappings {
@@ -608,6 +628,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn compilation_unit_identity_includes_source_content_hashes() {
+        let paths = vec!["src/A.sol".to_owned()];
+        let source_a = BTreeMap::from([("src/A.sol".to_owned(), format!("0x{}", "11".repeat(32)))]);
+        let source_b = BTreeMap::from([("src/A.sol".to_owned(), format!("0x{}", "22".repeat(32)))]);
+        let unit_id = |source_hashes: &BTreeMap<String, String>| {
+            deterministic_unit_id(
+                &paths,
+                "0.8.24+commit.example",
+                false,
+                200,
+                Some("cancun"),
+                &[],
+                source_hashes,
+            )
+        };
+        assert_ne!(unit_id(&source_a), unit_id(&source_b));
+    }
+
     fn compile_inventory(files: &[(&str, &str)]) -> Option<(tempfile::TempDir, ContractInventory)> {
         let compiler = Solc::new(SolcConfig::new("solc"));
         let version = compiler.version().ok()?;
@@ -657,6 +696,12 @@ mod tests {
             eprintln!("Skipping inventory integration: solc is unavailable.");
             return;
         };
+        assert!(
+            inventory
+                .sources
+                .iter()
+                .all(|source| source.content_keccak256.is_some())
+        );
         assert_eq!(inventory.contracts.len(), 4);
         let same_contracts: Vec<_> = inventory
             .contracts

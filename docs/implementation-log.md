@@ -101,3 +101,22 @@ results are recorded in the milestone reports.
   analysis, conflicting bytecode observations, malformed bytecode, and hash
   mismatches. Snapshot data is evidence, not proof of proxy execution,
   dependency completeness, or authority.
+- Commit: `f0736b6` (`Add historical contract snapshots`).
+
+### Stage 7 — Runtime bytecode identity and audited-build verification
+
+- Added source-content Keccak-256 commitments to the inventory. Compilation
+  unit identity now includes those commitments as well as compiler identity,
+  settings, paths, and remappings.
+- Added runtime Keccak comparison, exact byte-for-byte comparison, and a
+  separate template comparison that masks only compiler-reported link and
+  immutable reference ranges. Solidity metadata bytes are not stripped.
+- Added source/build metadata comparison and an API that recompiles with the
+  configured `solc` before comparing inventories. Audited-build assessment is
+  a match only when source/build metadata and exact deployed runtime agree.
+- Missing source commitments, malformed reference data, linked libraries, and
+  immutable values remain inconclusive. The API treats the supplied inventory
+  as the audited baseline but cannot authenticate its audit provenance.
+- Tests cover changed source commitments, exact runtime matches and
+  mismatches, link/immutable masking, malformed ranges, and reproducible
+  compilation against a real local `solc` when available.

@@ -18,8 +18,15 @@ use serde_json::{Map, Value, json};
 use thiserror::Error;
 
 pub mod inventory;
+pub mod verification;
 
 pub use inventory::{InventoryError, build_inventory, normalize_bytecode};
+pub use verification::{
+    AuditedBuildAssessment, AuditedBuildError, BuildMetadataComparison, ReproducibilityError,
+    RuntimeBytecodeVerification, RuntimeVerificationError, VerificationStatus,
+    assess_audited_build_equivalence, compare_build_metadata, verify_reproducible_compilation,
+    verify_runtime_bytecode,
+};
 
 const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STDOUT_BYTES: usize = 128 * 1024 * 1024;

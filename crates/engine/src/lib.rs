@@ -5,6 +5,7 @@ mod bytecode;
 mod cfg;
 mod eip1967;
 mod proxy_execution;
+mod security_drift;
 mod snapshot_dependencies;
 mod snapshot_diff;
 mod stack;
@@ -31,6 +32,10 @@ pub use proxy_execution::{
     ProxyDispatchPath, ProxyDispatchRoute, ProxyDispatchStatus, ProxyExecutionAnalysis,
     ProxyExecutionDiagnostic, ProxyExecutionDiagnosticCode, ProxyExecutionError, ProxyStorageLoad,
     analyze_proxy_execution,
+};
+pub use security_drift::{
+    DriftConfidence, SecurityDrift, SecurityDriftError, SecurityDriftKind, SecurityDriftReport,
+    SecurityDriftStatus, analyze_security_drift,
 };
 pub use snapshot_dependencies::{SnapshotDependencyError, enrich_snapshot_dependencies};
 pub use snapshot_diff::{

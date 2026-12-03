@@ -170,3 +170,27 @@ results are recorded in the milestone reports.
   `cargo clippy --workspace --all-targets -- -D warnings`, and
   `git diff --check`.
 - Commit: `f251690` (`Reconstruct trust and authority relationships`).
+
+### Stage 10 — Security drift analysis
+
+- Added `engine::analyze_security_drift` over validated, block-pinned snapshot
+  comparisons. Results carry before/after state, change descriptions, evidence
+  references, confidence categories, affected assumptions, and concrete
+  validation steps.
+- Covered runtime identity, storage values/layouts, implementation and beacon
+  configuration, admin-slot observations, dependencies, authority claims,
+  build-verification results, and missing observation coverage. Report retains
+  each snapshot's capability coverage.
+- Drift results do not assert exploitability. Missing observations, static
+  candidates, slot values, beacon results, and incomplete compiler evidence
+  retain their respective uncertainty.
+- Tests cover runtime identity and evidence, missing-contract coverage,
+  authority uncertainty, compatible/incompatible and missing storage-layout
+  inputs, and deterministic report coverage ordering.
+- `cargo check --workspace`, `cargo fmt --all -- --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings`, and
+  `git diff --check` passed. `cargo test --workspace` intermittently failed in
+  the existing compiler malformed-output fixture when tests ran in parallel;
+  that test passed in isolation and the complete suite passed with
+  `RUST_TEST_THREADS=1 cargo test --workspace` (143 tests).
+- Commit: pending.

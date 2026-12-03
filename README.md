@@ -180,6 +180,27 @@ attribute beacon administrators, and the engine does not establish privileged
 functions or effective control. Those absences remain limitations rather than
 synthetic nodes or conclusions.
 
+## Security drift analysis
+
+The `engine::analyze_security_drift` API compares two validated snapshots from
+the same chain and returns a deterministic report tied to their pinned block
+numbers and hashes. Each drift item carries the previous and current observed
+state, change description, evidence references, confidence category, why the
+change may matter, assumptions to reassess, and follow-up validation steps.
+Runtime code, storage values, proxy relationships, dependencies, authority
+claims, build-verification results, observation coverage, and optional
+compiler-evidenced storage layouts are included.
+
+Drift describes observed changes and reassessment needs, not vulnerabilities
+or exploitability. Missing observations remain unresolved; storage layouts
+without compiler-artifact provenance remain inconclusive. An implementation
+slot, admin value, beacon result, or static dependency candidate is not
+upgraded into proof of active dispatch, effective authority, or runtime use.
+Snapshot coverage is retained in the report so unavailable analysis is visible
+alongside the comparison. Only relationships present in the input snapshots are
+compared; owner/role reconstruction and execution-path drift are not fabricated
+when those observations are unavailable.
+
 ## EVM bytecode decoding
 
 The `engine::decode` API decodes legacy EVM bytecode through Cancun. It records

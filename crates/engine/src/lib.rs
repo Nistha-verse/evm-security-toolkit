@@ -1,11 +1,16 @@
 //! Deterministic analysis over already acquired, serializable EVM observations.
 
 mod bytecode;
+mod cfg;
 mod eip1967;
 
 pub use bytecode::{
     DecodeError, EvmFork, Instruction, Opcode, OpcodeAvailability, OpcodeMetadata, decode,
     decode_hex, opcode_metadata,
+};
+pub use cfg::{
+    BasicBlock, BlockReachability, ControlFlowEdge, ControlFlowEdgeKind, ControlFlowGraph,
+    analyze_control_flow, analyze_control_flow_hex,
 };
 pub use eip1967::{
     ProxyAnalysis, ProxyDiagnostic, ProxyDiagnosticCode, ProxyRelationship, ProxyRelationshipKind,

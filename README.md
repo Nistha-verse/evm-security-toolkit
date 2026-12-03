@@ -111,6 +111,15 @@ does not build basic blocks, determine reachability, resolve jumps, or infer
 proxy dispatch; decoded opcode presence alone is not evidence that an
 instruction executes.
 
+The `engine::analyze_control_flow` API groups decoded instructions into basic
+blocks and emits sequential, static, conditional, dynamic, and invalid jump
+edges. A direct PUSH immediately before JUMP/JUMPI is the only jump target
+resolved at this stage, and it is accepted only when it points to an actual
+JUMPDEST instruction boundary. Dynamic jumps are left unresolved; candidate
+JUMPDEST blocks that may be reached through one are marked unknown rather than
+unreachable. This CFG is not stack-aware and does not establish concrete
+execution paths.
+
 ## Project and compiler behavior
 
 The public `project::discover_project` API discovers generic Solidity trees,

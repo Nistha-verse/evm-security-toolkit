@@ -269,3 +269,4 @@ results are recorded in the milestone reports.
 - `cargo fmt --all -- --check`, `cargo test --workspace`,
   `cargo clippy --workspace --all-targets -- -D warnings`, and
   `git diff --check` all passed.
+- Fix commit: `e92d1a8` (`Refine branch and storage-value analysis`).

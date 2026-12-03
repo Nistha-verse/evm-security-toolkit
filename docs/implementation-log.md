@@ -219,4 +219,4 @@ results are recorded in the milestone reports.
   and failed on a later parallel rerun in the existing compiler malformed-
   output fixture; the complete suite passed with
   `RUST_TEST_THREADS=1 cargo test --workspace` (148 tests).
-- CLI commit: pending.
+- CLI commit: `a584549` (`Expose analysis workflows through the CLI`).

@@ -8,6 +8,7 @@ mod proxy_execution;
 mod snapshot_dependencies;
 mod snapshot_diff;
 mod stack;
+mod trust_authority;
 
 pub use access::{
     CallKind, CallOpcodeObservation, CallTarget, CreationKind, CreationOpcodeObservation,
@@ -41,4 +42,8 @@ pub use stack::{
     AbstractValue, BlockStackState, CreationScheme, EvmWord, InstructionStackState, StackAnalysis,
     StackEffect, StackHeight, StackIssue, StackIssueKind, StorageSpace, SymbolicValue,
     analyze_stack, stack_effect,
+};
+pub use trust_authority::{
+    AuthorityEffectiveness, TrustAuthorityError, TrustAuthorityGraph, TrustEdge, TrustEdgeKind,
+    TrustEvidenceLevel, TrustNode, TrustNodeKind, reconstruct_trust_authority,
 };

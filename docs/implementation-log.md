@@ -148,3 +148,25 @@ results are recorded in the milestone reports.
   `git diff --check`. One parallel test run hit a transient compiler-test
   `Broken pipe`; the isolated test and a subsequent full suite both passed.
 - Commit: `4ee8a18` (`Compare protocol snapshots and assess upgrade changes`).
+
+### Stage 9 — Trust and authority reconstruction
+
+- Added a deterministic trust graph projection over validated snapshot
+  addresses and relationships. Edges retain the source relationship status,
+  evidence references, and a basis distinguishing direct observations,
+  static reconstruction, inference, and unresolved hypotheses.
+- EIP-1967 admin-slot edges are explicitly marked as not establishing
+  effective authority. Static dependency edges remain call-target candidates,
+  and beacon implementation results do not prove proxy dispatch.
+- Authority coverage is partial when admin-slot or explicit authority evidence
+  exists and unavailable otherwise. The current snapshot/RPC interfaces do not
+  acquire owner/role observations, beacon-administrator attribution, or
+  privileged-function proofs; no such relationships are fabricated.
+- Tests cover admin-slot uncertainty, static dependency evidence, absent and
+  unresolved authority data, conflicting code observations, and deterministic
+  graph output under relationship reordering.
+- Validation passed: `cargo check --workspace`, `cargo test --workspace`
+  (137 tests), `cargo fmt --all -- --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings`, and
+  `git diff --check`.
+- Commit: pending.

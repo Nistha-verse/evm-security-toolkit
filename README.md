@@ -163,6 +163,23 @@ insertions before prior storage; appended entries and source-level renames
 remain compatible when their storage positions and types are unchanged. This
 is a layout comparison, not a proof of semantic equivalence or upgrade safety.
 
+## Trust and authority graph
+
+The `engine::reconstruct_trust_authority` API projects a validated snapshot
+into deterministic address nodes and evidence-backed relationship edges.
+EIP-1967 implementation, beacon, and admin slot values remain direct
+observations; an admin-slot edge explicitly reports that effective authority
+is not established. Beacon implementation call results are not treated as
+proof of proxy dispatch. Dependency edges derived by the engine remain static
+call-target candidates, not proof of runtime execution or criticality.
+
+The graph marks authority-analysis coverage partial only when snapshot
+evidence includes an admin-slot value or an explicit authority claim; otherwise
+it is unavailable. The current collector does not query owner/role APIs or
+attribute beacon administrators, and the engine does not establish privileged
+functions or effective control. Those absences remain limitations rather than
+synthetic nodes or conclusions.
+
 ## EVM bytecode decoding
 
 The `engine::decode` API decodes legacy EVM bytecode through Cancun. It records

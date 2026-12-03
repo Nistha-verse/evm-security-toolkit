@@ -3,9 +3,11 @@
 A deterministic Solidity project and deployed-EVM inspection toolkit. The current
 CLI workflows compile discovered Solidity sources with an explicitly selected
 `solc`, build a serializable contract inventory, or collect read-only account
-observations from an HTTP JSON-RPC endpoint. The EVM library also exposes
-block-pinned protocol snapshot collection. There are no compiler downloads,
-project-script execution, transaction signing, or transaction broadcasting.
+observations and block-pinned protocol snapshots from an HTTP JSON-RPC
+endpoint. It also exposes local bytecode, control-flow, proxy, snapshot diff,
+authority graph, build-verification, and security-drift workflows. There are no
+compiler downloads, project-script execution, transaction signing, or
+transaction broadcasting.
 
 ## Requirements
 
@@ -26,7 +28,8 @@ cargo run -p cli -- scan ./my-protocol \
   --solc-version '=0.8.24' \
   --optimizer \
   --optimizer-runs 200 \
-  --evm-version shanghai
+  --evm-version shanghai \
+  --inventory-output ./build/inventory.json
 ```
 
 `--solc-version` is an optional semantic-version requirement. The selected
@@ -35,6 +38,15 @@ another compiler. Scan emits JSON containing project and compiler diagnostics,
 the compilation status, settings, and (only when compilation succeeds) the
 normalized inventory. A discovery error or compilation failure results in a
 non-zero exit status.
+`--inventory-output` saves the raw inventory for verification commands. All
+commands emit JSON by default; add `--format markdown` for a readable report.
+
+Decode bytecode and inspect its basic-block graph locally:
+
+```sh
+cargo run -p cli -- decode --bytecode 0x6001600055 --fork cancun
+cargo run -p cli -- cfg --bytecode 0x6001600055 --fork cancun --format markdown
+```
 
 ## Runtime bytecode and build verification
 
@@ -140,7 +152,49 @@ not inferred by the RPC collector. `engine::enrich_snapshot_dependencies`
 adds fork-aware static call-target candidates and unresolved call records when
 run; it does not prove execution. The collector reports dependency coverage as
 unavailable until that analysis is applied, and authority coverage remains
-partial until the authority-analysis milestone.
+partial or unavailable; coverage is not proof of effective control.
+
+Collect and save a pinned snapshot, optionally adding static dependency
+candidates:
+
+```sh
+cargo run -p cli -- snapshot \
+  --chain-id 1 --address 0x... --block 21000000 \
+  --analyze-dependencies --fork cancun --save-to baseline.json
+```
+
+Analyze a saved snapshot, compare two snapshots, or generate a drift report:
+
+```sh
+cargo run -p cli -- proxy --snapshot baseline.json --address 0x...
+cargo run -p cli -- authority --snapshot baseline.json
+cargo run -p cli -- compare --previous baseline.json --current later.json
+cargo run -p cli -- drift --previous baseline.json --current later.json \
+  --format markdown
+```
+
+`compare` and `drift` accept `--storage-layouts` with JSON shaped as
+`{"previous":[...],"current":[...]}`; each array item contains `address`,
+compiler `layout`, and compiler-artifact `evidence_refs`.
+
+Runtime verification uses the raw inventory saved by `scan`:
+
+```sh
+cargo run -p cli -- verify-runtime \
+  --inventory ./build/inventory.json --snapshot baseline.json \
+  --address 0x... --source-path src/Token.sol --contract Token
+```
+
+`verify-build` re-runs the selected compiler against the project and records
+the evidence-backed result in a separate snapshot file:
+
+```sh
+cargo run -p cli -- verify-build \
+  --inventory ./build/inventory.json --project ./my-protocol \
+  --solc /path/to/solc --snapshot baseline.json \
+  --address 0x... --source-path src/Token.sol --contract Token \
+  --output-snapshot verified.json
+```
 
 ## Snapshot comparison and storage-layout changes
 

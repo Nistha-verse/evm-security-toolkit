@@ -10,6 +10,7 @@ engine = { path = "../engine" }
 evm = { path = "../evm" }
 evm-core = { path = "../core" }
 project = { path = "../project" }
+report = { path = "../report" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -17,3 +18,6 @@ tokio.workspace = true
 [[bin]]
 name = "evm-toolkit"
 path = "src/main.rs"
+
+[dev-dependencies]
+tempfile.workspace = true

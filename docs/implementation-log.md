@@ -194,3 +194,29 @@ results are recorded in the milestone reports.
   that test passed in isolation and the complete suite passed with
   `RUST_TEST_THREADS=1 cargo test --workspace` (143 tests).
 - Commit: `94c1641` (`Add security drift analysis`).
+
+### Stage 11 — Reporting and CLI
+
+- Added reusable pretty-JSON and structured Markdown rendering in the `report`
+  crate, including nested fields and explicit empty-result rendering.
+- Report tests passed. Workspace validation passed with
+  `cargo check --workspace`, `RUST_TEST_THREADS=1 cargo test --workspace`
+  (144 tests), `cargo fmt --all -- --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings`, and
+  `git diff --check`.
+- Report commits: `b536cba` (`Add JSON and Markdown report rendering`) and
+  `d98f3f4` (`Record report crate dependencies in lockfile`).
+- Added CLI workflows for fork-aware decode/CFG analysis, snapshot collection,
+  proxy execution, snapshot comparison, trust graph reconstruction, drift
+  reports, runtime verification, and reproducible build verification. All
+  commands can emit JSON or Markdown; scan can save an inventory and build
+  verification writes its record to a separate snapshot.
+- Added four CLI end-to-end tests for JSON decode, Markdown output, snapshot
+  drift, and explicit failure on invalid input.
+- `cargo check --workspace`, `cargo fmt --all -- --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings`, and
+  `git diff --check` passed. `cargo test --workspace` passed once (148 tests)
+  and failed on a later parallel rerun in the existing compiler malformed-
+  output fixture; the complete suite passed with
+  `RUST_TEST_THREADS=1 cargo test --workspace` (148 tests).
+- CLI commit: pending.

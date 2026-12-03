@@ -1295,8 +1295,10 @@ dependencies = [
  "evm",
  "evm-core",
  "project",
+ "report",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

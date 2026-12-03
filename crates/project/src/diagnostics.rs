@@ -18,6 +18,8 @@ pub enum DiagnosticCode {
     UnreadableDirectory,
     UnreadableFile,
     FileTooLarge,
+    AggregateSourceSizeLimitReached,
+    SourceCountLimitReached,
     SymlinkSkipped,
     PathOutsideRoot,
     TraversalLimitReached,

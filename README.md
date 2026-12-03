@@ -41,6 +41,14 @@ non-zero exit status.
 `--inventory-output` saves the raw inventory for verification commands. All
 commands emit JSON by default; add `--format markdown` for a readable report.
 
+## Input and project limits
+
+Project discovery reads at most 16 MiB per Solidity source and 64 MiB total
+across discovered and imported sources, with a 100,000-source limit. JSON input
+files used by CLI analysis commands are limited to 128 MiB. Limit exhaustion is
+reported as a diagnostic or an explicit command error rather than treated as
+complete input.
+
 Decode bytecode and inspect its basic-block graph locally:
 
 ```sh

@@ -138,17 +138,20 @@ fn executable_fixture(source: &str) -> (tempfile::TempDir, std::path::PathBuf) {
 #[test]
 fn malformed_compiler_json_and_nonzero_compiler_exit_are_structured() {
     let (_directory, malformed) = executable_fixture(
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'Version: 0.8.24+commit.test\\n'; else printf 'not json'; fi\n",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'Version: 0.8.24+commit.test\\n'; else cat >/dev/null; printf 'not json'; fi\n",
     );
     let (_project_directory, project) =
         test_project(&[("A.sol", "pragma solidity ^0.8.0; contract A {}")]);
     let error = Solc::new(SolcConfig::new(malformed))
         .compile(&project)
         .expect_err("malformed compiler output");
-    assert!(matches!(error, CompilerError::MalformedJson(_)));
+    assert!(
+        matches!(error, CompilerError::MalformedJson(_)),
+        "unexpected compiler error: {error:?}"
+    );
 
     let (_directory, failing) = executable_fixture(
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'Version: 0.8.24+commit.test\\n'; else printf '{\"errors\":[{\"severity\":\"error\",\"type\":\"ParserError\",\"message\":\"controlled error\"}]}'; exit 1; fi\n",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'Version: 0.8.24+commit.test\\n'; else cat >/dev/null; printf '{\"errors\":[{\"severity\":\"error\",\"type\":\"ParserError\",\"message\":\"controlled error\"}]}'; exit 1; fi\n",
     );
     let result = Solc::new(SolcConfig::new(failing))
         .compile(&project)

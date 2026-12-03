@@ -491,13 +491,23 @@ pub fn reconstruct_eip1967(
         && !is_zero_address(admin)
         && let Some(relationship) = relationships.last_mut()
     {
-        relationship.status = ProxyRelationshipStatus::Observed;
-        relationship.validation_status = ValidationStatus::Unvalidated;
-        relationship.confidence = Confidence::High;
-        relationship.diagnostics.push(
-            "The admin slot value is observed; this does not establish upgrade authority."
-                .to_owned(),
-        );
+        if root_context_valid {
+            relationship.status = ProxyRelationshipStatus::Observed;
+            relationship.validation_status = ValidationStatus::Unvalidated;
+            relationship.confidence = Confidence::High;
+            relationship.diagnostics.push(
+                "The admin slot value is observed; this does not establish upgrade authority."
+                    .to_owned(),
+            );
+        } else {
+            relationship.status = ProxyRelationshipStatus::Unresolved;
+            relationship.validation_status = ValidationStatus::Inconclusive;
+            relationship.confidence = Confidence::Low;
+            relationship.diagnostics.push(
+                "The admin slot value cannot be attributed to the requested contract because its observation context is inconsistent or unpinned."
+                    .to_owned(),
+            );
+        }
     }
 
     relationships.sort_by_key(|relationship| {
@@ -1524,6 +1534,24 @@ mod tests {
                 .diagnostics
                 .iter()
                 .any(|message| message.contains("authority"))
+        );
+    }
+
+    #[test]
+    fn inconsistent_root_identity_does_not_report_admin_as_observed() {
+        let mut proxy = base_observation();
+        proxy.account.address = IMPLEMENTATION.to_owned();
+
+        let analysis = reconstruct_eip1967(&proxy, None);
+        let admin = relationship(&analysis, ProxyRelationshipKind::Admin);
+
+        assert_eq!(admin.status, ProxyRelationshipStatus::Unresolved);
+        assert_eq!(admin.validation_status, ValidationStatus::Inconclusive);
+        assert!(
+            admin
+                .diagnostics
+                .iter()
+                .any(|message| message.contains("cannot be attributed"))
         );
     }
 

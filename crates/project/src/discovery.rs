@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,32 @@ const MAX_DIRECTORY_DEPTH: usize = 128;
 const MAX_DISCOVERED_FILES: usize = 100_000;
 const MAX_TRAVERSED_ENTRIES: usize = 1_000_000;
 const MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_TOTAL_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+
+enum SourceReadError {
+    LimitExceeded,
+    Io(io::Error),
+}
+
+#[derive(Default)]
+struct SourceBudget {
+    file_count: usize,
+    bytes: u64,
+    size_limit_reached: bool,
+}
+
+fn read_source_file(path: &Path, max_bytes: u64) -> Result<String, SourceReadError> {
+    let file = std::fs::File::open(path).map_err(SourceReadError::Io)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(SourceReadError::Io)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(SourceReadError::LimitExceeded);
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| SourceReadError::Io(io::Error::new(io::ErrorKind::InvalidData, error)))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceFile {
@@ -42,6 +68,9 @@ pub enum UnresolvedImportReason {
     Missing,
     OutsideAllowedRoot,
     UnsupportedPath,
+    FileTooLarge,
+    AggregateSourceSizeLimitReached,
+    SourceCountLimitReached,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,7 +138,7 @@ pub fn discover_project(root: impl AsRef<Path>) -> io::Result<Project> {
 
     let mut contents = BTreeMap::new();
     let mut scanned = HashSet::new();
-    let mut file_count = 0usize;
+    let mut source_budget = SourceBudget::default();
     for relative_root in source_roots {
         scan_root(
             &root,
@@ -117,8 +146,11 @@ pub fn discover_project(root: impl AsRef<Path>) -> io::Result<Project> {
             &mut scanned,
             &mut contents,
             &mut diagnostics,
-            &mut file_count,
+            &mut source_budget,
         );
+        if source_budget.file_count > MAX_DISCOVERED_FILES || source_budget.size_limit_reached {
+            break;
+        }
     }
 
     let mut canonical_to_relative: HashMap<PathBuf, String> = contents
@@ -161,6 +193,7 @@ pub fn discover_project(root: impl AsRef<Path>) -> io::Result<Project> {
         &mut canonical_to_relative,
         &mut sources,
         &mut diagnostics,
+        &mut source_budget,
     );
     sources.sort_by(|left, right| left.path.cmp(&right.path));
     let graph = build_graph(&sources);
@@ -215,8 +248,11 @@ fn scan_root(
     visited: &mut HashSet<PathBuf>,
     contents: &mut BTreeMap<String, String>,
     diagnostics: &mut Vec<Diagnostic>,
-    file_count: &mut usize,
+    source_budget: &mut SourceBudget,
 ) {
+    if source_budget.size_limit_reached || source_budget.file_count > MAX_DISCOVERED_FILES {
+        return;
+    }
     let absolute = root.join(relative_root);
     if !absolute.exists() {
         diagnostics.push(Diagnostic::new(
@@ -330,11 +366,11 @@ fn scan_root(
             {
                 continue;
             }
-            *file_count += 1;
-            if *file_count > MAX_DISCOVERED_FILES {
+            source_budget.file_count += 1;
+            if source_budget.file_count > MAX_DISCOVERED_FILES {
                 diagnostics.push(Diagnostic::new(
                     DiagnosticSeverity::Error,
-                    DiagnosticCode::TraversalLimitReached,
+                    DiagnosticCode::SourceCountLimitReached,
                     relative_path(root, &path),
                     format!("Source file count exceeds the limit of {MAX_DISCOVERED_FILES}."),
                 ));
@@ -373,11 +409,45 @@ fn scan_root(
                 ));
                 continue;
             }
-            match std::fs::read_to_string(&path) {
+            let remaining_bytes = MAX_TOTAL_SOURCE_BYTES.saturating_sub(source_budget.bytes);
+            if metadata.len() > remaining_bytes {
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticSeverity::Error,
+                    DiagnosticCode::AggregateSourceSizeLimitReached,
+                    Some(normalized),
+                    format!(
+                        "Discovered Solidity sources exceed the {MAX_TOTAL_SOURCE_BYTES}-byte aggregate limit."
+                    ),
+                ));
+                source_budget.size_limit_reached = true;
+                return;
+            }
+            match read_source_file(&path, MAX_SOURCE_BYTES.min(remaining_bytes)) {
                 Ok(content) => {
+                    source_budget.bytes += content.len() as u64;
                     contents.entry(normalized).or_insert(content);
                 }
-                Err(error) => diagnostics.push(Diagnostic::new(
+                Err(SourceReadError::LimitExceeded) => {
+                    if remaining_bytes < MAX_SOURCE_BYTES {
+                        diagnostics.push(Diagnostic::new(
+                            DiagnosticSeverity::Error,
+                            DiagnosticCode::AggregateSourceSizeLimitReached,
+                            Some(normalized),
+                            format!(
+                                "Discovered Solidity sources exceed the {MAX_TOTAL_SOURCE_BYTES}-byte aggregate limit."
+                            ),
+                        ));
+                        source_budget.size_limit_reached = true;
+                        return;
+                    }
+                    diagnostics.push(Diagnostic::new(
+                        DiagnosticSeverity::Error,
+                        DiagnosticCode::FileTooLarge,
+                        Some(normalized),
+                        format!("Solidity source exceeds the {MAX_SOURCE_BYTES}-byte limit."),
+                    ));
+                }
+                Err(SourceReadError::Io(error)) => diagnostics.push(Diagnostic::new(
                     DiagnosticSeverity::Error,
                     DiagnosticCode::UnreadableFile,
                     Some(path_string(path.strip_prefix(root).unwrap_or(&path))),
@@ -396,6 +466,7 @@ fn resolve_imports(
     canonical_to_relative: &mut HashMap<PathBuf, String>,
     sources: &mut Vec<SourceFile>,
     diagnostics: &mut Vec<Diagnostic>,
+    source_budget: &mut SourceBudget,
 ) {
     let library_roots: Vec<PathBuf> = config.library_roots.iter().map(PathBuf::from).collect();
     let mut source_index = 0;
@@ -417,8 +488,37 @@ fn resolve_imports(
             match resolution {
                 Ok(target) => {
                     if !sources.iter().any(|source| source.path == target) {
+                        if source_budget.size_limit_reached {
+                            sources[source_index].imports[import_index].resolution =
+                                ImportResolution::Unresolved {
+                                    reason: UnresolvedImportReason::AggregateSourceSizeLimitReached,
+                                };
+                            import_index += 1;
+                            continue;
+                        }
+                        if source_budget.file_count >= MAX_DISCOVERED_FILES {
+                            if source_budget.file_count == MAX_DISCOVERED_FILES {
+                                diagnostics.push(Diagnostic::new(
+                                    DiagnosticSeverity::Error,
+                                    DiagnosticCode::SourceCountLimitReached,
+                                    Some(target.clone()),
+                                    format!(
+                                        "Discovered and imported Solidity sources exceed the {MAX_DISCOVERED_FILES}-file limit."
+                                    ),
+                                ));
+                                source_budget.file_count += 1;
+                            }
+                            sources[source_index].imports[import_index].resolution =
+                                ImportResolution::Unresolved {
+                                    reason: UnresolvedImportReason::SourceCountLimitReached,
+                                };
+                            import_index += 1;
+                            continue;
+                        }
                         let target_path = root.join(&target);
                         let target_metadata = std::fs::metadata(&target_path);
+                        let remaining_bytes =
+                            MAX_TOTAL_SOURCE_BYTES.saturating_sub(source_budget.bytes);
                         let read_result = match target_metadata {
                             Ok(metadata) if metadata.len() > MAX_SOURCE_BYTES => {
                                 diagnostics.push(Diagnostic::new(
@@ -429,24 +529,80 @@ fn resolve_imports(
                                         "Imported Solidity source exceeds the {MAX_SOURCE_BYTES}-byte limit."
                                     ),
                                 ));
-                                None
+                                Err(UnresolvedImportReason::FileTooLarge)
                             }
-                            Ok(_) => match std::fs::read_to_string(target_path) {
-                                Ok(content) => Some(Ok(content)),
-                                Err(error) => Some(Err(error)),
+                            Ok(metadata) if metadata.len() > remaining_bytes => {
+                                diagnostics.push(Diagnostic::new(
+                                    DiagnosticSeverity::Error,
+                                    DiagnosticCode::AggregateSourceSizeLimitReached,
+                                    Some(target.clone()),
+                                    format!(
+                                        "Discovered Solidity sources exceed the {MAX_TOTAL_SOURCE_BYTES}-byte aggregate limit."
+                                    ),
+                                ));
+                                source_budget.size_limit_reached = true;
+                                Err(UnresolvedImportReason::AggregateSourceSizeLimitReached)
+                            }
+                            Ok(_) => match read_source_file(
+                                &target_path,
+                                MAX_SOURCE_BYTES.min(remaining_bytes),
+                            ) {
+                                Ok(content) => Ok(content),
+                                Err(SourceReadError::LimitExceeded)
+                                    if remaining_bytes < MAX_SOURCE_BYTES =>
+                                {
+                                    diagnostics.push(Diagnostic::new(
+                                        DiagnosticSeverity::Error,
+                                        DiagnosticCode::AggregateSourceSizeLimitReached,
+                                        Some(target.clone()),
+                                        format!(
+                                            "Discovered Solidity sources exceed the {MAX_TOTAL_SOURCE_BYTES}-byte aggregate limit."
+                                        ),
+                                    ));
+                                    source_budget.size_limit_reached = true;
+                                    Err(UnresolvedImportReason::AggregateSourceSizeLimitReached)
+                                }
+                                Err(SourceReadError::LimitExceeded) => {
+                                    diagnostics.push(Diagnostic::new(
+                                        DiagnosticSeverity::Error,
+                                        DiagnosticCode::FileTooLarge,
+                                        Some(target.clone()),
+                                        format!(
+                                            "Imported Solidity source exceeds the {MAX_SOURCE_BYTES}-byte limit."
+                                        ),
+                                    ));
+                                    Err(UnresolvedImportReason::FileTooLarge)
+                                }
+                                Err(SourceReadError::Io(error)) => {
+                                    diagnostics.push(Diagnostic::new(
+                                        DiagnosticSeverity::Error,
+                                        DiagnosticCode::UnreadableFile,
+                                        Some(target.clone()),
+                                        format!("Could not read imported Solidity source: {error}"),
+                                    ));
+                                    Err(UnresolvedImportReason::Missing)
+                                }
                             },
-                            Err(error) => Some(Err(error)),
+                            Err(error) => {
+                                diagnostics.push(Diagnostic::new(
+                                    DiagnosticSeverity::Error,
+                                    DiagnosticCode::UnreadableFile,
+                                    Some(target.clone()),
+                                    format!("Could not read imported Solidity source: {error}"),
+                                ));
+                                Err(UnresolvedImportReason::Missing)
+                            }
                         };
                         match read_result {
-                            None => {
+                            Err(reason) => {
                                 sources[source_index].imports[import_index].resolution =
-                                    ImportResolution::Unresolved {
-                                        reason: UnresolvedImportReason::Missing,
-                                    };
+                                    ImportResolution::Unresolved { reason };
                                 import_index += 1;
                                 continue;
                             }
-                            Some(Ok(content)) => {
+                            Ok(content) => {
+                                source_budget.bytes += content.len() as u64;
+                                source_budget.file_count += 1;
                                 let (parsed, errors) = parse_imports(&content);
                                 for error in errors {
                                     diagnostics.push(Diagnostic::new(
@@ -470,22 +626,9 @@ fn resolve_imports(
                                         .collect(),
                                 });
                             }
-                            Some(Err(error)) => {
-                                diagnostics.push(Diagnostic::new(
-                                    DiagnosticSeverity::Error,
-                                    DiagnosticCode::UnreadableFile,
-                                    Some(target.clone()),
-                                    format!("Could not read imported Solidity source: {error}"),
-                                ));
-                                sources[source_index].imports[import_index].resolution =
-                                    ImportResolution::Unresolved {
-                                        reason: UnresolvedImportReason::Missing,
-                                    };
-                                import_index += 1;
-                                continue;
-                            }
                         }
                     }
+
                     sources[source_index].imports[import_index].resolution =
                         ImportResolution::Resolved { target };
                 }
@@ -1051,6 +1194,55 @@ import "./Real.sol";"#,
                 .diagnostics
                 .iter()
                 .any(|diagnostic| diagnostic.code == DiagnosticCode::FileTooLarge)
+        );
+    }
+
+    #[test]
+    fn aggregate_source_limit_includes_imported_sources() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        fs::create_dir_all(directory.path().join("src")).expect("create source directory");
+        fs::create_dir_all(directory.path().join("vendor")).expect("create vendor directory");
+        fs::write(
+            directory.path().join("foundry.toml"),
+            "src = 'src'\nlibs = []\n",
+        )
+        .expect("write project configuration");
+        let mut main = String::new();
+        for index in 0..5 {
+            main.push_str(&format!("import '../vendor/{index}.sol';\n"));
+            fs::write(
+                directory.path().join(format!("vendor/{index}.sol")),
+                vec![b'x'; MAX_SOURCE_BYTES as usize],
+            )
+            .expect("write imported source");
+        }
+        fs::write(directory.path().join("src/Main.sol"), main).expect("write root source");
+
+        let project = discover_project(directory.path()).expect("discover project");
+
+        assert_eq!(project.sources.len(), 4);
+        assert!(matches!(
+            source(&project, "src/Main.sol").imports[3].resolution,
+            ImportResolution::Unresolved {
+                reason: UnresolvedImportReason::AggregateSourceSizeLimitReached
+            }
+        ));
+        assert!(matches!(
+            source(&project, "src/Main.sol").imports[4].resolution,
+            ImportResolution::Unresolved {
+                reason: UnresolvedImportReason::AggregateSourceSizeLimitReached
+            }
+        ));
+        assert!(project.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == DiagnosticCode::AggregateSourceSizeLimitReached
+        }));
+        assert!(
+            project
+                .sources
+                .iter()
+                .map(|source| source.content.len() as u64)
+                .sum::<u64>()
+                <= MAX_TOTAL_SOURCE_BYTES
         );
     }
 }

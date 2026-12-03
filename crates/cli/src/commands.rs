@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -25,6 +26,8 @@ use super::{
     AnalyzeArgs, BytecodeArgs, Cli, Command, InspectArgs, OutputFormat, ProxyArgs, ScanArgs,
     SnapshotArgs, SnapshotFileArgs, SnapshotPairArgs, VerifyBuildArgs, VerifyRuntimeArgs,
 };
+
+const MAX_JSON_INPUT_BYTES: u64 = 128 * 1024 * 1024;
 
 pub(super) async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let format = cli.format;
@@ -364,7 +367,25 @@ fn emit<T: Serialize>(
 }
 
 fn load_json<T: DeserializeOwned>(path: &Path) -> Result<T, Box<dyn std::error::Error>> {
-    let contents = std::fs::read(path)?;
+    let metadata = std::fs::metadata(path)?;
+    if metadata.len() > MAX_JSON_INPUT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("JSON input exceeds the {MAX_JSON_INPUT_BYTES}-byte limit."),
+        )
+        .into());
+    }
+    let file = std::fs::File::open(path)?;
+    let mut contents = Vec::new();
+    file.take(MAX_JSON_INPUT_BYTES.saturating_add(1))
+        .read_to_end(&mut contents)?;
+    if contents.len() as u64 > MAX_JSON_INPUT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("JSON input exceeds the {MAX_JSON_INPUT_BYTES}-byte limit."),
+        )
+        .into());
+    }
     Ok(serde_json::from_slice(&contents)?)
 }
 
@@ -411,4 +432,23 @@ fn has_discovery_errors(project: &Project) -> bool {
         .diagnostics
         .iter()
         .any(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_input_over_the_size_limit_is_rejected_before_parsing() {
+        let directory = tempfile::tempdir().expect("temporary input directory");
+        let path = directory.path().join("oversized.json");
+        std::fs::File::create(&path)
+            .expect("create sparse input")
+            .set_len(MAX_JSON_INPUT_BYTES + 1)
+            .expect("extend sparse input");
+
+        let error = load_json::<serde_json::Value>(&path).expect_err("oversized JSON input");
+
+        assert!(error.to_string().contains("exceeds the"));
+    }
 }

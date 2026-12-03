@@ -220,3 +220,29 @@ results are recorded in the milestone reports.
   output fixture; the complete suite passed with
   `RUST_TEST_THREADS=1 cargo test --workspace` (148 tests).
 - CLI commit: `a584549` (`Expose analysis workflows through the CLI`).
+
+### Stage 12 — Release hardening
+
+- Added a 64 MiB aggregate Solidity source budget shared by project roots and
+  imported files, while preserving the 16 MiB per-file and 100,000-file
+  limits. Reads are bounded even if a file grows after its size is checked.
+  Aggregate-size, per-file-size, and source-count failures remain explicit in
+  diagnostics and import resolutions.
+- Bounded CLI JSON input to 128 MiB with a size check and a capped read, so
+  snapshots, inventories, and storage-layout inputs cannot be read without
+  limit.
+- Tightened EIP-1967 admin-slot attribution: a nonzero slot is only described
+  as observed when its root contract and block context are valid. This still
+  records a slot value, not effective authority.
+- Updated malformed-output compiler fixtures to consume Standard JSON input
+  before returning output. This targets a fixture race without changing
+  production subprocess handling.
+- README documents the enforced input limits. `cargo check --workspace`,
+  `cargo test --workspace` (151 tests), `cargo fmt --all -- --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings`, and
+  `git diff --check` passed. One earlier parallel workspace test run failed
+  at the malformed-output fixture assertion; the final workspace run passed,
+  five focused fixture runs passed, and three repeated compiler-crate test
+  runs passed. The intermittent failure was not reproduced, so it remains a
+  validation caveat rather than a claimed fixed production defect.
+- Stage 12 changes and final commit details are recorded below after commit.

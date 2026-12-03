@@ -64,6 +64,44 @@ fn decode_command_emits_structured_json() {
 }
 
 #[test]
+fn cfg_command_reports_infeasible_jumpi_edges_without_removing_syntax() {
+    let output = invoke(&["cfg", "--bytecode", "6000600657005b00"]);
+    assert!(output.status.success());
+    let graph: Value = serde_json::from_slice(&output.stdout).expect("JSON CFG output");
+
+    let jump = graph["edges"]
+        .as_array()
+        .expect("CFG edges")
+        .iter()
+        .find(|edge| edge["kind"] == "conditional_jump")
+        .expect("syntactic conditional jump edge");
+    let fallthrough = graph["edges"]
+        .as_array()
+        .expect("CFG edges")
+        .iter()
+        .find(|edge| edge["kind"] == "fallthrough")
+        .expect("syntactic fallthrough edge");
+
+    assert_eq!(jump["feasibility"], "infeasible");
+    assert_eq!(jump["to_pc"], 6);
+    assert_eq!(fallthrough["feasibility"], "feasible");
+    assert_eq!(fallthrough["to_pc"], 5);
+    assert_eq!(graph["blocks"][2]["reachability"], "unreachable");
+
+    let markdown = invoke(&[
+        "cfg",
+        "--bytecode",
+        "6000600657005b00",
+        "--format",
+        "markdown",
+    ]);
+    assert!(markdown.status.success());
+    let report = String::from_utf8(markdown.stdout).expect("Markdown CFG report");
+    assert!(report.contains("feasibility"));
+    assert!(report.contains("infeasible"));
+}
+
+#[test]
 fn markdown_output_uses_the_report_renderer() {
     let output = invoke(&["decode", "--bytecode", "600000", "--format", "markdown"]);
     assert!(output.status.success());

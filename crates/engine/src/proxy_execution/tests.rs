@@ -113,6 +113,32 @@ fn links_implementation_slot_load_to_delegatecall_and_pinned_value() {
 }
 
 #[test]
+fn delegatecall_behind_a_proven_impossible_jumpi_is_unreachable() {
+    let mut code = vec![0x60, 0x00, 0x60, 0x06, 0x57, 0x00, 0x5b];
+    code.extend(implementation_delegatecall_bytecode());
+    let mut proxy = proxy_observation(code);
+    proxy.storage.push(storage_observation(
+        EIP1967_IMPLEMENTATION_SLOT,
+        IMPLEMENTATION_ADDRESS,
+        StorageObservationOrigin::Erc1967ImplementationSlot,
+    ));
+
+    let analysis = analyze_proxy_execution(&proxy, None, EvmFork::Cancun).expect("analysis");
+
+    assert!(
+        analysis.dispatch_paths.iter().all(|path| {
+            path.reachability == BlockReachability::Unreachable
+                && path.status == ProxyDispatchStatus::Unreachable
+        }),
+        "impossible-branch calls must not produce feasible dispatch paths: {:?}",
+        analysis.dispatch_paths
+    );
+    assert!(analysis.diagnostics.iter().any(|diagnostic| {
+        diagnostic.code == ProxyExecutionDiagnosticCode::ImplementationSlotNotRead
+    }));
+}
+
+#[test]
 fn links_a_masked_implementation_slot_load_to_delegatecall() {
     let mut code = vec![0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x7f];
     code.extend(hex_bytes(

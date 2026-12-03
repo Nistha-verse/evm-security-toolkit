@@ -1,12 +1,11 @@
 use super::*;
 use crate::bytecode::EvmFork;
-use crate::cfg::analyze_control_flow;
-use crate::stack::{StackIssueKind, analyze_stack};
+use crate::cfg::analyze_control_flow_with_stack;
+use crate::stack::StackIssueKind;
 use sha3::{Digest, Keccak256};
 
 fn analyze_accesses(bytecode: &[u8], fork: EvmFork) -> StorageCallAnalysis {
-    let graph = analyze_control_flow(bytecode, fork);
-    let stack = analyze_stack(&graph);
+    let (graph, stack) = analyze_control_flow_with_stack(bytecode, fork);
     analyze_storage_and_calls(&graph, &stack)
 }
 
@@ -38,7 +37,7 @@ fn records_persistent_load_and_store_slots_and_values() {
 }
 
 #[test]
-fn derives_mapping_slot_when_key_and_base_slot_are_provable() {
+fn resolves_two_word_keccak_storage_slot_without_mapping_claim() {
     let analysis = analyze_accesses(
         &[
             0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x00, 0x60, 0x20, 0x52, 0x60, 0x40, 0x60, 0x00,
@@ -53,16 +52,79 @@ fn derives_mapping_slot_when_key_and_base_slot_are_provable() {
     assert_eq!(storage.resolved_slot, Some(expected_slot));
     assert_eq!(
         storage.slot,
-        Some(AbstractValue::Symbolic(SymbolicValue::MappingStorageSlot {
-            key: Box::new(AbstractValue::Constant(EvmWord::from_u64(1))),
-            base_slot: EvmWord::ZERO,
-            derived_slot: Some(expected_slot),
+        Some(AbstractValue::Symbolic(SymbolicValue::Keccak256Result {
+            preimage_words: vec![
+                AbstractValue::Constant(EvmWord::from_u64(1)),
+                AbstractValue::Constant(EvmWord::ZERO),
+            ],
+            hash: Some(expected_slot),
         }))
     );
 }
 
 #[test]
-fn retains_mapping_formula_for_a_symbolic_calldata_key() {
+fn ordinary_keccak_hash_is_resolved_without_a_solidity_layout_claim() {
+    let analysis = analyze_accesses(
+        &[
+            0x60, 0x07, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0x20, 0x54,
+        ],
+        EvmFork::Cancun,
+    );
+    let expected_hash = EvmWord {
+        bytes: Keccak256::digest(word(7)).into(),
+    };
+
+    assert_eq!(
+        analysis.storage_opcodes[0].resolved_slot,
+        Some(expected_hash),
+        "computed slot: {:?}",
+        analysis.storage_opcodes[0].slot
+    );
+    assert_eq!(
+        analysis.storage_opcodes[0].slot,
+        Some(AbstractValue::Symbolic(SymbolicValue::Keccak256Result {
+            preimage_words: vec![AbstractValue::Constant(EvmWord::from_u64(7))],
+            hash: Some(expected_hash),
+        }))
+    );
+}
+
+#[test]
+fn keccak_of_a_known_hash_preserves_the_exact_nested_result() {
+    let analysis = analyze_accesses(
+        &[
+            0x60, 0x07, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0x20, 0x60, 0x00, 0x52, 0x60,
+            0x20, 0x60, 0x00, 0x20, 0x54,
+        ],
+        EvmFork::Cancun,
+    );
+    let first_hash = EvmWord {
+        bytes: Keccak256::digest(word(7)).into(),
+    };
+    let expected_hash = EvmWord {
+        bytes: Keccak256::digest(first_hash.bytes).into(),
+    };
+
+    assert_eq!(
+        analysis.storage_opcodes[0].resolved_slot,
+        Some(expected_hash),
+        "computed slot: {:?}",
+        analysis.storage_opcodes[0].slot
+    );
+    assert_eq!(
+        analysis.storage_opcodes[0].slot,
+        Some(AbstractValue::Symbolic(SymbolicValue::Keccak256Result {
+            preimage_words: vec![AbstractValue::Symbolic(SymbolicValue::Keccak256Result {
+                preimage_words: vec![AbstractValue::Constant(EvmWord::from_u64(7))],
+                hash: Some(first_hash),
+            })],
+            hash: Some(expected_hash),
+        }))
+    );
+}
+
+#[test]
+fn retains_symbolic_keccak_preimage_without_mapping_claim() {
     let analysis = analyze_accesses(
         &[
             0x60, 0x00, 0x35, 0x60, 0x00, 0x52, 0x60, 0x01, 0x60, 0x20, 0x52, 0x60, 0x40, 0x60,
@@ -74,18 +136,20 @@ fn retains_mapping_formula_for_a_symbolic_calldata_key() {
     assert!(storage.resolved_slot.is_none());
     assert_eq!(
         storage.slot,
-        Some(AbstractValue::Symbolic(SymbolicValue::MappingStorageSlot {
-            key: Box::new(AbstractValue::Symbolic(SymbolicValue::CalldataLoad {
-                offset: Some(EvmWord::ZERO),
-            })),
-            base_slot: EvmWord::from_u64(1),
-            derived_slot: None,
+        Some(AbstractValue::Symbolic(SymbolicValue::Keccak256Result {
+            preimage_words: vec![
+                AbstractValue::Symbolic(SymbolicValue::CalldataLoad {
+                    offset: Some(EvmWord::ZERO),
+                }),
+                AbstractValue::Constant(EvmWord::from_u64(1)),
+            ],
+            hash: None,
         }))
     );
 }
 
 #[test]
-fn derives_dynamic_array_element_slot_from_memory_hash_and_index() {
+fn resolves_hash_plus_index_without_array_claim() {
     let analysis = analyze_accesses(
         &[
             0x60, 0x05, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0x20, 0x60, 0x03, 0x01, 0x54,
@@ -104,14 +168,14 @@ fn derives_dynamic_array_element_slot_from_memory_hash_and_index() {
     assert_eq!(storage.resolved_slot, Some(expected_slot));
     assert_eq!(
         storage.slot,
-        Some(AbstractValue::Symbolic(
-            SymbolicValue::WordArrayElementSlot {
-                base_slot: EvmWord::from_u64(5),
-                array_base_slot: Some(array_base),
-                index: Box::new(AbstractValue::Constant(EvmWord::from_u64(3))),
-                derived_slot: Some(expected_slot),
-            }
-        ))
+        Some(AbstractValue::Symbolic(SymbolicValue::HashOffset {
+            base_hash: Box::new(AbstractValue::Symbolic(SymbolicValue::Keccak256Result {
+                preimage_words: vec![AbstractValue::Constant(EvmWord::from_u64(5))],
+                hash: Some(array_base),
+            })),
+            offset: Box::new(AbstractValue::Constant(EvmWord::from_u64(3))),
+            derived_value: Some(expected_slot),
+        }))
     );
 }
 
@@ -137,6 +201,81 @@ fn resolves_call_address_and_keeps_delegatecall_distinct() {
         call.target.as_ref().map(|target| &target.value),
         Some(&AbstractValue::Constant(EvmWord { bytes: target_word }))
     );
+}
+
+#[test]
+fn storage_hash_patterns_do_not_become_call_target_addresses() {
+    let mut mapping_hash = vec![
+        0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x00, 0x60, 0x20, 0x52, 0x60, 0x40, 0x60, 0x00, 0x20,
+    ];
+    mapping_hash.extend([
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x93, 0x60, 0xff, 0xf4,
+    ]);
+    let mapping = analyze_accesses(&mapping_hash, EvmFork::Cancun);
+    assert!(
+        matches!(
+            mapping.calls[0].target.as_ref().map(|target| &target.value),
+            Some(AbstractValue::Symbolic(SymbolicValue::Keccak256Result {
+                hash: Some(_),
+                ..
+            }))
+        ),
+        "unexpected mapping target: {:?}",
+        mapping.calls[0].target
+    );
+    assert_eq!(
+        mapping.calls[0]
+            .target
+            .as_ref()
+            .and_then(|target| target.address),
+        None
+    );
+
+    let mut array_element = vec![
+        0x60, 0x05, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0x20, 0x60, 0x03, 0x01,
+    ];
+    array_element.extend([
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x93, 0x60, 0xff, 0xf4,
+    ]);
+    let array = analyze_accesses(&array_element, EvmFork::Cancun);
+    assert!(matches!(
+        array.calls[0].target.as_ref().map(|target| &target.value),
+        Some(AbstractValue::Symbolic(SymbolicValue::HashOffset {
+            derived_value: Some(_),
+            ..
+        }))
+    ));
+    assert_eq!(
+        array.calls[0]
+            .target
+            .as_ref()
+            .and_then(|target| target.address),
+        None
+    );
+}
+
+#[test]
+fn legacy_mapping_and_array_slots_are_not_reinterpreted_as_addresses() {
+    let derived = EvmWord { bytes: [0x11; 32] };
+    for value in [
+        AbstractValue::Symbolic(SymbolicValue::MappingStorageSlot {
+            key: Box::new(AbstractValue::Constant(EvmWord::from_u64(1))),
+            base_slot: EvmWord::ZERO,
+            derived_slot: Some(derived),
+        }),
+        AbstractValue::Symbolic(SymbolicValue::WordArrayBaseSlot {
+            base_slot: EvmWord::ZERO,
+            derived_slot: derived,
+        }),
+        AbstractValue::Symbolic(SymbolicValue::WordArrayElementSlot {
+            base_slot: EvmWord::ZERO,
+            array_base_slot: Some(derived),
+            index: Box::new(AbstractValue::Constant(EvmWord::from_u64(1))),
+            derived_slot: Some(derived),
+        }),
+    ] {
+        assert_eq!(address_from_value(&value), None);
+    }
 }
 
 #[test]

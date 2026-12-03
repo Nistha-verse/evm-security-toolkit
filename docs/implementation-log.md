@@ -246,3 +246,26 @@ results are recorded in the milestone reports.
   runs passed. The intermittent failure was not reproduced, so it remains a
   validation caveat rather than a claimed fixed production defect.
 - Commit: `5390559` (`Harden input limits and provenance checks`).
+
+### Corrective analysis review
+
+- Added stack-informed CFG refinement while retaining all syntactic edges.
+  Proven-zero JUMPI conditions mark target edges infeasible; proven-nonzero
+  conditions mark fallthrough infeasible; unknown values retain both edges as
+  unknown. Proxy reconstruction, snapshot dependency analysis, and the CLI CFG
+  workflow now consume the refined graph. This establishes abstract static
+  feasibility only, not runtime execution.
+- Tightened call-target address conversion to accept concrete constants only.
+  Mapping-shaped and array-shaped hashes remain non-address abstract values.
+- KECCAK propagation now carries its preimage words and exact hash separately
+  from Solidity-layout claims. Hash-plus-offset arithmetic preserves the exact
+  result where possible without asserting that the value is a mapping or
+  dynamic-array slot. Legacy serialized symbolic variants remain readable but
+  are no longer emitted by this inference path.
+- Added adversarial coverage for zero/nonzero/unknown JUMPI conditions,
+  impossible-branch proxy DELEGATECALL, storage hashes used as call targets,
+  ordinary hashes, and mapping-/array-shaped hash preimages. Validation and
+  CLI JSON/Markdown report rendering now expose the refined feasibility.
+- `cargo fmt --all -- --check`, `cargo test --workspace`,
+  `cargo clippy --workspace --all-targets -- -D warnings`, and
+  `git diff --check` all passed.

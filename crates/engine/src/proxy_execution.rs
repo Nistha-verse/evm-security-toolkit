@@ -10,12 +10,13 @@ use thiserror::Error;
 use crate::access::{CallKind, StorageCallAnalysis, StorageOperation, analyze_storage_and_calls};
 use crate::bytecode::{DecodeError, EvmFork};
 use crate::cfg::{
-    BlockReachability, ControlFlowGraph, analyze_control_flow_hex, decoded_bytecode_bytes,
+    BlockReachability, ControlFlowGraph, analyze_control_flow_hex_with_stack,
+    decoded_bytecode_bytes,
 };
 use crate::eip1967::{
     ProxyAnalysis, ProxyRelationshipKind, ProxyRelationshipStatus, reconstruct_eip1967,
 };
-use crate::stack::{AbstractValue, StorageSpace, SymbolicValue, analyze_stack};
+use crate::stack::{AbstractValue, StorageSpace, SymbolicValue};
 
 #[derive(Debug, Error)]
 pub enum ProxyExecutionError {
@@ -118,8 +119,8 @@ pub fn analyze_proxy_execution(
     fork: EvmFork,
 ) -> Result<ProxyExecutionAnalysis, ProxyExecutionError> {
     let observation_analysis = reconstruct_eip1967(proxy, targets);
-    let graph = analyze_control_flow_hex(&proxy.account.runtime_bytecode, fork)?;
-    let stack = analyze_stack(&graph);
+    let (graph, stack) =
+        analyze_control_flow_hex_with_stack(&proxy.account.runtime_bytecode, fork)?;
     let storage_calls = analyze_storage_and_calls(&graph, &stack);
     let root_context_valid = has_valid_root_context(proxy);
     let code_existence_consistent = proxy.account.code_exists == !graph.blocks.is_empty();

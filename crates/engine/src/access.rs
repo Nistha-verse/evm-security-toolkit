@@ -263,25 +263,15 @@ fn resolve_storage_slot(value: &AbstractValue) -> Option<EvmWord> {
         AbstractValue::Symbolic(SymbolicValue::WordArrayBaseSlot { derived_slot, .. }) => {
             Some(*derived_slot)
         }
+        AbstractValue::Symbolic(SymbolicValue::Keccak256Result { hash, .. }) => *hash,
+        AbstractValue::Symbolic(SymbolicValue::HashOffset { derived_value, .. }) => *derived_value,
         AbstractValue::Symbolic(_) | AbstractValue::Unknown => None,
     }
 }
 
 fn address_from_value(value: &AbstractValue) -> Option<[u8; 20]> {
-    let word = match value {
-        AbstractValue::Constant(word) => *word,
-        AbstractValue::Symbolic(SymbolicValue::MappingStorageSlot {
-            derived_slot: Some(word),
-            ..
-        })
-        | AbstractValue::Symbolic(SymbolicValue::WordArrayElementSlot {
-            derived_slot: Some(word),
-            ..
-        }) => *word,
-        AbstractValue::Symbolic(SymbolicValue::WordArrayBaseSlot { derived_slot, .. }) => {
-            *derived_slot
-        }
-        AbstractValue::Symbolic(_) | AbstractValue::Unknown => return None,
+    let AbstractValue::Constant(word) = value else {
+        return None;
     };
     word.bytes[12..].try_into().ok()
 }

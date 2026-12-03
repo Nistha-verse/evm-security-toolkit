@@ -10,8 +10,7 @@ use thiserror::Error;
 
 use crate::access::analyze_storage_and_calls;
 use crate::bytecode::{DecodeError, EvmFork, OpcodeAvailability};
-use crate::cfg::{BlockReachability, analyze_control_flow_hex, decoded_bytecode_bytes};
-use crate::stack::analyze_stack;
+use crate::cfg::{BlockReachability, analyze_control_flow_hex_with_stack, decoded_bytecode_bytes};
 
 #[derive(Debug, Error)]
 pub enum SnapshotDependencyError {
@@ -152,12 +151,13 @@ fn analyze_code_dependencies(
     relationships: &mut Vec<SnapshotRelationship>,
     evidence: &mut Vec<Evidence>,
 ) -> Result<(), SnapshotDependencyError> {
-    let graph = analyze_control_flow_hex(observation.bytecode, fork).map_err(|source| {
-        SnapshotDependencyError::InvalidRuntimeBytecode {
-            address: observation.address.to_owned(),
-            source,
-        }
-    })?;
+    let (graph, stack) =
+        analyze_control_flow_hex_with_stack(observation.bytecode, fork).map_err(|source| {
+            SnapshotDependencyError::InvalidRuntimeBytecode {
+                address: observation.address.to_owned(),
+                source,
+            }
+        })?;
     if observation.code_exists != !graph.blocks.is_empty() {
         return Err(
             SnapshotDependencyError::InconsistentRuntimeCodeObservation {
@@ -180,7 +180,6 @@ fn analyze_code_dependencies(
     }
 
     let code_evidence_id = code_evidence_id(snapshot, observation)?;
-    let stack = analyze_stack(&graph);
     let accesses = analyze_storage_and_calls(&graph, &stack);
     for call in &accesses.calls {
         if call.reachability == BlockReachability::Unreachable

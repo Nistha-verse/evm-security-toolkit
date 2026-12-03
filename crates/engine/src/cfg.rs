@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::bytecode::{
     DecodeError, EvmFork, Instruction, Opcode, OpcodeAvailability, decode, decode_hex,
 };
+use crate::stack::{EvmWord, StackAnalysis, analyze_stack, known_word_value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,12 +35,24 @@ pub enum ControlFlowEdgeKind {
     InvalidConditionalJump,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlFlowEdgeFeasibility {
+    #[default]
+    SyntacticOnly,
+    Feasible,
+    Infeasible,
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlFlowEdge {
     pub from_pc: usize,
     pub to_pc: Option<usize>,
     pub kind: ControlFlowEdgeKind,
     pub target_value: Option<String>,
+    #[serde(default)]
+    pub feasibility: ControlFlowEdgeFeasibility,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +95,143 @@ pub fn analyze_control_flow_hex(
 ) -> Result<ControlFlowGraph, DecodeError> {
     let instructions = decode_hex(bytecode, fork)?;
     Ok(build_control_flow_graph(instructions, fork))
+}
+
+/// Builds a syntactic CFG, then refines branch feasibility with stack constants.
+///
+/// The returned graph retains all syntactic edges. `Infeasible` marks an edge
+/// ruled out by a proven JUMPI condition; `Unknown` keeps both outcomes when
+/// the condition cannot be determined.
+pub fn analyze_control_flow_with_stack(
+    bytecode: &[u8],
+    fork: EvmFork,
+) -> (ControlFlowGraph, StackAnalysis) {
+    refine_control_flow(build_control_flow_graph(decode(bytecode, fork), fork))
+}
+
+/// Hexadecimal-bytecode variant of [`analyze_control_flow_with_stack`].
+pub fn analyze_control_flow_hex_with_stack(
+    bytecode: &str,
+    fork: EvmFork,
+) -> Result<(ControlFlowGraph, StackAnalysis), DecodeError> {
+    let instructions = decode_hex(bytecode, fork)?;
+    Ok(refine_control_flow(build_control_flow_graph(
+        instructions,
+        fork,
+    )))
+}
+
+fn refine_control_flow(mut graph: ControlFlowGraph) -> (ControlFlowGraph, StackAnalysis) {
+    loop {
+        let stack = analyze_stack(&graph);
+        let changed = refine_edge_feasibility(&mut graph, &stack);
+        mark_reachability(&mut graph.blocks, &graph.edges);
+        if !changed {
+            return (graph, stack);
+        }
+    }
+}
+
+fn refine_edge_feasibility(graph: &mut ControlFlowGraph, stack: &StackAnalysis) -> bool {
+    let stack_by_pc: BTreeMap<usize, _> = stack
+        .instructions
+        .iter()
+        .map(|state| (state.pc, state))
+        .collect();
+    let mut changed = false;
+    for edge in &mut graph.edges {
+        if edge.feasibility == ControlFlowEdgeFeasibility::SyntacticOnly {
+            edge.feasibility = if matches!(
+                edge.kind,
+                ControlFlowEdgeKind::DynamicJump | ControlFlowEdgeKind::DynamicConditionalJump
+            ) {
+                ControlFlowEdgeFeasibility::Unknown
+            } else {
+                ControlFlowEdgeFeasibility::Feasible
+            };
+            changed = true;
+        }
+    }
+    for block in &graph.blocks {
+        let Some(jumpi) = block
+            .instructions
+            .last()
+            .filter(|instruction| instruction.byte() == 0x57 && is_executable(instruction))
+        else {
+            continue;
+        };
+        let Some(state) = stack_by_pc.get(&jumpi.pc) else {
+            for edge in graph
+                .edges
+                .iter_mut()
+                .filter(|edge| edge.from_pc == block.start_pc)
+            {
+                if matches!(
+                    edge.kind,
+                    ControlFlowEdgeKind::ConditionalJump
+                        | ControlFlowEdgeKind::DynamicConditionalJump
+                        | ControlFlowEdgeKind::InvalidConditionalJump
+                        | ControlFlowEdgeKind::Fallthrough
+                ) && edge.feasibility != ControlFlowEdgeFeasibility::Unknown
+                {
+                    edge.feasibility = ControlFlowEdgeFeasibility::Unknown;
+                    changed = true;
+                }
+            }
+            continue;
+        };
+        let condition = state
+            .before_values
+            .as_deref()
+            .and_then(|values| {
+                values
+                    .len()
+                    .checked_sub(2)
+                    .and_then(|index| values.get(index))
+            })
+            .and_then(known_word_value)
+            .map(|word| word != EvmWord::ZERO);
+        for edge in graph
+            .edges
+            .iter_mut()
+            .filter(|edge| edge.from_pc == block.start_pc)
+        {
+            let feasibility = match (edge.kind, condition) {
+                (
+                    ControlFlowEdgeKind::ConditionalJump
+                    | ControlFlowEdgeKind::DynamicConditionalJump
+                    | ControlFlowEdgeKind::InvalidConditionalJump,
+                    Some(condition),
+                ) => {
+                    if condition {
+                        ControlFlowEdgeFeasibility::Feasible
+                    } else {
+                        ControlFlowEdgeFeasibility::Infeasible
+                    }
+                }
+                (ControlFlowEdgeKind::Fallthrough, Some(condition)) => {
+                    if condition {
+                        ControlFlowEdgeFeasibility::Infeasible
+                    } else {
+                        ControlFlowEdgeFeasibility::Feasible
+                    }
+                }
+                (
+                    ControlFlowEdgeKind::ConditionalJump
+                    | ControlFlowEdgeKind::DynamicConditionalJump
+                    | ControlFlowEdgeKind::InvalidConditionalJump
+                    | ControlFlowEdgeKind::Fallthrough,
+                    None,
+                ) => ControlFlowEdgeFeasibility::Unknown,
+                _ => ControlFlowEdgeFeasibility::Feasible,
+            };
+            if edge.feasibility != feasibility {
+                edge.feasibility = feasibility;
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 fn build_control_flow_graph(instructions: Vec<Instruction>, fork: EvmFork) -> ControlFlowGraph {
@@ -128,6 +278,7 @@ fn build_control_flow_graph(instructions: Vec<Instruction>, fork: EvmFork) -> Co
                         to_pc: Some(to_pc),
                         kind: ControlFlowEdgeKind::Fallthrough,
                         target_value: None,
+                        feasibility: ControlFlowEdgeFeasibility::SyntacticOnly,
                     });
                 }
             }
@@ -139,6 +290,7 @@ fn build_control_flow_graph(instructions: Vec<Instruction>, fork: EvmFork) -> Co
                         to_pc: Some(to_pc),
                         kind: ControlFlowEdgeKind::Fallthrough,
                         target_value: None,
+                        feasibility: ControlFlowEdgeFeasibility::SyntacticOnly,
                     });
                 }
             }
@@ -224,6 +376,7 @@ fn jump_edge(
                         ControlFlowEdgeKind::StaticJump
                     },
                     target_value: Some(format!("0x{}", encode_hex(&value))),
+                    feasibility: ControlFlowEdgeFeasibility::SyntacticOnly,
                 };
             }
             ControlFlowEdge {
@@ -235,6 +388,7 @@ fn jump_edge(
                     ControlFlowEdgeKind::InvalidJump
                 },
                 target_value: Some(format!("0x{}", encode_hex(&value))),
+                feasibility: ControlFlowEdgeFeasibility::SyntacticOnly,
             }
         }
         None => ControlFlowEdge {
@@ -246,6 +400,7 @@ fn jump_edge(
                 ControlFlowEdgeKind::DynamicJump
             },
             target_value: None,
+            feasibility: ControlFlowEdgeFeasibility::SyntacticOnly,
         },
     }
 }
@@ -324,6 +479,9 @@ fn mark_reachability(blocks: &mut [BasicBlock], edges: &[ControlFlowEdge]) {
     let mut all_jumpdestinations_maybe_reachable = false;
     let mut outgoing = BTreeMap::<usize, Vec<&ControlFlowEdge>>::new();
     for edge in edges {
+        if edge.feasibility == ControlFlowEdgeFeasibility::Infeasible {
+            continue;
+        }
         outgoing.entry(edge.from_pc).or_default().push(edge);
     }
     while let Some((pc, definite)) = queue.pop_front() {
@@ -412,6 +570,98 @@ mod tests {
             Some(5)
         );
         assert_eq!(graph.blocks[1].reachability, BlockReachability::Reachable);
+        assert_eq!(graph.blocks[2].reachability, BlockReachability::Reachable);
+    }
+
+    #[test]
+    fn stack_proven_zero_condition_excludes_the_jump_target() {
+        let (graph, _) = analyze_control_flow_with_stack(
+            &[
+                0x60, 0x01, 0x60, 0x02, 0x14, 0x60, 0x09, 0x57, 0x00, 0x5b, 0x00,
+            ],
+            EvmFork::Frontier,
+        );
+        assert_eq!(
+            edge(&graph, 0, ControlFlowEdgeKind::ConditionalJump).feasibility,
+            ControlFlowEdgeFeasibility::Infeasible
+        );
+        assert_eq!(
+            edge(&graph, 0, ControlFlowEdgeKind::Fallthrough).feasibility,
+            ControlFlowEdgeFeasibility::Feasible
+        );
+        assert_eq!(graph.blocks[2].reachability, BlockReachability::Unreachable);
+    }
+
+    #[test]
+    fn exact_keccak_value_can_prove_a_nonzero_jumpi_condition() {
+        let (graph, _) = analyze_control_flow_with_stack(
+            &[
+                0x60, 0x07, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0x20, 0x60, 0x0e, 0x57, 0x00,
+                0x5b, 0x00,
+            ],
+            EvmFork::Frontier,
+        );
+
+        assert_eq!(
+            edge(&graph, 0, ControlFlowEdgeKind::ConditionalJump).feasibility,
+            ControlFlowEdgeFeasibility::Feasible
+        );
+        assert_eq!(
+            edge(&graph, 0, ControlFlowEdgeKind::Fallthrough).feasibility,
+            ControlFlowEdgeFeasibility::Infeasible
+        );
+        assert_eq!(graph.blocks[1].reachability, BlockReachability::Unreachable);
+    }
+
+    #[test]
+    fn stack_proven_nonzero_condition_excludes_fallthrough() {
+        let (graph, _) = analyze_control_flow_with_stack(
+            &[0x60, 0x01, 0x60, 0x06, 0x57, 0x00, 0x5b, 0x00],
+            EvmFork::Frontier,
+        );
+        assert_eq!(
+            edge(&graph, 0, ControlFlowEdgeKind::ConditionalJump).feasibility,
+            ControlFlowEdgeFeasibility::Feasible
+        );
+        assert_eq!(
+            edge(&graph, 0, ControlFlowEdgeKind::Fallthrough).feasibility,
+            ControlFlowEdgeFeasibility::Infeasible
+        );
+        assert_eq!(graph.blocks[1].reachability, BlockReachability::Unreachable);
+        assert_eq!(graph.blocks[2].reachability, BlockReachability::Reachable);
+    }
+
+    #[test]
+    fn unknown_condition_preserves_both_syntactic_outcomes() {
+        let (graph, _) = analyze_control_flow_with_stack(
+            &[0x33, 0x60, 0x05, 0x57, 0x00, 0x5b, 0x00],
+            EvmFork::Frontier,
+        );
+        assert_eq!(
+            edge(&graph, 0, ControlFlowEdgeKind::ConditionalJump).feasibility,
+            ControlFlowEdgeFeasibility::Unknown
+        );
+        assert_eq!(
+            edge(&graph, 0, ControlFlowEdgeKind::Fallthrough).feasibility,
+            ControlFlowEdgeFeasibility::Unknown
+        );
+        assert_eq!(graph.blocks[1].reachability, BlockReachability::Reachable);
+        assert_eq!(graph.blocks[2].reachability, BlockReachability::Reachable);
+    }
+
+    #[test]
+    fn syntactic_graph_keeps_both_edges_unanalyzed() {
+        let graph = analyze_control_flow(
+            &[0x60, 0x00, 0x60, 0x06, 0x57, 0x00, 0x5b, 0x00],
+            EvmFork::Frontier,
+        );
+        assert!(
+            graph
+                .edges
+                .iter()
+                .filter(|edge| edge.from_pc == 0)
+                .all(|edge| { edge.feasibility == ControlFlowEdgeFeasibility::SyntacticOnly })
+        );
         assert_eq!(graph.blocks[2].reachability, BlockReachability::Reachable);
     }
 

@@ -3,7 +3,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::bytecode::{Instruction, OpcodeAvailability};
-use crate::cfg::{BlockReachability, ControlFlowEdge, ControlFlowEdgeKind, ControlFlowGraph};
+use crate::cfg::{
+    BlockReachability, ControlFlowEdge, ControlFlowEdgeFeasibility, ControlFlowEdgeKind,
+    ControlFlowGraph,
+};
 
 mod effects;
 mod memory;
@@ -55,20 +58,37 @@ pub enum SymbolicValue {
     AddressExtraction {
         value: Box<AbstractValue>,
     },
+    /// Legacy serialized form. The analyzer no longer infers this from KECCAK
+    /// shape alone; it uses [`SymbolicValue::Keccak256Result`] instead.
     MappingStorageSlot {
         key: Box<AbstractValue>,
         base_slot: EvmWord,
         derived_slot: Option<EvmWord>,
     },
+    /// Legacy serialized form. The analyzer no longer infers array semantics
+    /// from a one-word KECCAK preimage alone.
     WordArrayBaseSlot {
         base_slot: EvmWord,
         derived_slot: EvmWord,
     },
+    /// Legacy serialized form. The analyzer no longer infers array semantics
+    /// from a KECCAK-plus-ADD pattern alone.
     WordArrayElementSlot {
         base_slot: EvmWord,
         array_base_slot: Option<EvmWord>,
         index: Box<AbstractValue>,
         derived_slot: Option<EvmWord>,
+    },
+    /// Exact KECCAK256 provenance, without asserting a Solidity storage layout.
+    Keccak256Result {
+        preimage_words: Vec<AbstractValue>,
+        hash: Option<EvmWord>,
+    },
+    /// Modular addition of an abstract hash and an offset, not proof of an array.
+    HashOffset {
+        base_hash: Box<AbstractValue>,
+        offset: Box<AbstractValue>,
+        derived_value: Option<EvmWord>,
     },
     MemoryLoad {
         offset: Option<EvmWord>,
@@ -164,7 +184,8 @@ struct Simulation {
 /// Only directly modeled operations produce constants. Values that cannot be
 /// proven are retained as symbolic or unknown; differing merge values become
 /// unknown. Dynamic CFG edges carry the post-JUMP stack to every candidate
-/// JUMPDEST.
+/// JUMPDEST. Proven-infeasible edges are omitted when the graph was refined by
+/// [`crate::cfg::analyze_control_flow_with_stack`].
 pub fn analyze_stack(graph: &ControlFlowGraph) -> StackAnalysis {
     let Some(entry_pc) = graph.entry_pc else {
         return StackAnalysis {
@@ -222,6 +243,9 @@ pub fn analyze_stack(graph: &ControlFlowGraph) -> StackAnalysis {
             continue;
         };
         for edge in outgoing.get(&block_pc).into_iter().flatten() {
+            if edge.feasibility == ControlFlowEdgeFeasibility::Infeasible {
+                continue;
+            }
             match edge.kind {
                 ControlFlowEdgeKind::StaticJump
                 | ControlFlowEdgeKind::ConditionalJump
@@ -645,10 +669,7 @@ fn result_value(
     memory: &BTreeMap<usize, AbstractValue>,
     memory_complete: bool,
 ) -> AbstractValue {
-    let constant = |index: usize| match args.get(index) {
-        Some(AbstractValue::Constant(value)) => Some(*value),
-        _ => None,
-    };
+    let constant = |index: usize| args.get(index).and_then(known_word_value);
     match byte {
         0x01 => array_element_add(args).unwrap_or_else(|| match (constant(0), constant(1)) {
             (Some(left), Some(right)) => AbstractValue::Constant(add_words(left, right)),
@@ -760,34 +781,21 @@ fn address_extraction(args: &[AbstractValue]) -> Option<AbstractValue> {
 }
 
 fn array_element_add(args: &[AbstractValue]) -> Option<AbstractValue> {
-    let (base_slot, array_base_slot, index) = match (args.first()?, args.get(1)?) {
-        (
-            AbstractValue::Symbolic(SymbolicValue::WordArrayBaseSlot {
-                base_slot,
-                derived_slot,
-            }),
-            index,
-        )
-        | (
-            index,
-            AbstractValue::Symbolic(SymbolicValue::WordArrayBaseSlot {
-                base_slot,
-                derived_slot,
-            }),
-        ) => (*base_slot, *derived_slot, index),
+    let (base_hash, offset) = match (args.first()?, args.get(1)?) {
+        (base @ AbstractValue::Symbolic(SymbolicValue::Keccak256Result { .. }), offset)
+        | (offset, base @ AbstractValue::Symbolic(SymbolicValue::Keccak256Result { .. })) => {
+            (base, offset)
+        }
         _ => return None,
     };
-    let index = index.clone();
-    let derived_slot =
-        abstract_value_as_word(&index).map(|index| add_words(array_base_slot, index));
-    Some(AbstractValue::Symbolic(
-        SymbolicValue::WordArrayElementSlot {
-            base_slot,
-            array_base_slot: Some(array_base_slot),
-            index: Box::new(index),
-            derived_slot,
-        },
-    ))
+    let derived_value = known_word_value(base_hash)
+        .zip(known_word_value(offset))
+        .map(|(base, offset)| add_words(base, offset));
+    Some(AbstractValue::Symbolic(SymbolicValue::HashOffset {
+        base_hash: Box::new(base_hash.clone()),
+        offset: Box::new(offset.clone()),
+        derived_value,
+    }))
 }
 
 fn keccak_result(
@@ -820,32 +828,20 @@ fn keccak_result(
     } else {
         None
     };
-    let first_word = abstract_value_as_word(&first);
-    let second_word = second.as_ref().and_then(abstract_value_as_word);
-    if size == 32
-        && let Some(base_slot) = resolved_storage_word(&first)
-    {
-        let derived_slot = keccak_words(&[base_slot]);
-        return AbstractValue::Symbolic(SymbolicValue::WordArrayBaseSlot {
-            base_slot,
-            derived_slot,
-        });
-    }
-    if size == 64
-        && let Some(base_slot) = second.as_ref().and_then(resolved_storage_word)
-    {
-        let derived_slot = resolved_storage_word(&first).map(|key| keccak_words(&[key, base_slot]));
-        return AbstractValue::Symbolic(SymbolicValue::MappingStorageSlot {
-            key: Box::new(first),
-            base_slot,
-            derived_slot,
-        });
-    }
-    match (first_word, second_word) {
-        (Some(first), Some(second)) => AbstractValue::Constant(keccak_words(&[first, second])),
-        (Some(first), None) if size == 32 => AbstractValue::Constant(keccak_words(&[first])),
-        _ => AbstractValue::Unknown,
-    }
+    let preimage_words = if let Some(second) = second {
+        vec![first, second]
+    } else {
+        vec![first]
+    };
+    let hash = preimage_words
+        .iter()
+        .map(known_word_value)
+        .collect::<Option<Vec<_>>>()
+        .map(|words| keccak_words(&words));
+    AbstractValue::Symbolic(SymbolicValue::Keccak256Result {
+        preimage_words,
+        hash,
+    })
 }
 
 fn keccak_words(words: &[EvmWord]) -> EvmWord {
@@ -864,7 +860,7 @@ fn abstract_value_as_word(value: &AbstractValue) -> Option<EvmWord> {
     }
 }
 
-fn resolved_storage_word(value: &AbstractValue) -> Option<EvmWord> {
+pub(crate) fn known_word_value(value: &AbstractValue) -> Option<EvmWord> {
     match value {
         AbstractValue::Constant(word) => Some(*word),
         AbstractValue::Symbolic(SymbolicValue::MappingStorageSlot { derived_slot, .. })
@@ -874,6 +870,8 @@ fn resolved_storage_word(value: &AbstractValue) -> Option<EvmWord> {
         AbstractValue::Symbolic(SymbolicValue::WordArrayBaseSlot { derived_slot, .. }) => {
             Some(*derived_slot)
         }
+        AbstractValue::Symbolic(SymbolicValue::Keccak256Result { hash, .. }) => *hash,
+        AbstractValue::Symbolic(SymbolicValue::HashOffset { derived_value, .. }) => *derived_value,
         AbstractValue::Symbolic(_) | AbstractValue::Unknown => None,
     }
 }

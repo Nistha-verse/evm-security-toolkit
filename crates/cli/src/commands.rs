@@ -10,9 +10,9 @@ use compiler::{
 };
 use engine::{
     ProxyAnalysis, SecurityDriftReport, SnapshotDiff, SnapshotStorageLayouts, TrustAuthorityGraph,
-    analyze_control_flow_hex, analyze_proxy_execution, analyze_security_drift, compare_snapshots,
-    decode_hex, eip1967_beacon_addresses, eip1967_target_addresses, enrich_snapshot_dependencies,
-    reconstruct_eip1967, reconstruct_trust_authority,
+    analyze_control_flow_hex_with_stack, analyze_proxy_execution, analyze_security_drift,
+    compare_snapshots, decode_hex, eip1967_beacon_addresses, eip1967_target_addresses,
+    enrich_snapshot_dependencies, reconstruct_eip1967, reconstruct_trust_authority,
 };
 use evm::{BlockSelection, InspectionConfig, InspectionRequest, Inspector, SnapshotRequest};
 use evm_core::{
@@ -192,7 +192,7 @@ fn run_cfg(
     args: BytecodeArgs,
     format: OutputFormat,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    let graph = analyze_control_flow_hex(&args.bytecode, args.fork.into())?;
+    let (graph, _) = analyze_control_flow_hex_with_stack(&args.bytecode, args.fork.into())?;
     emit(format, "EVM control-flow graph", &graph)?;
     Ok(ExitCode::SUCCESS)
 }

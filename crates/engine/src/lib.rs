@@ -20,8 +20,9 @@ pub use bytecode::{
     decode_hex, opcode_metadata,
 };
 pub use cfg::{
-    BasicBlock, BlockReachability, ControlFlowEdge, ControlFlowEdgeKind, ControlFlowGraph,
-    analyze_control_flow, analyze_control_flow_hex,
+    BasicBlock, BlockReachability, ControlFlowEdge, ControlFlowEdgeFeasibility,
+    ControlFlowEdgeKind, ControlFlowGraph, analyze_control_flow, analyze_control_flow_hex,
+    analyze_control_flow_hex_with_stack, analyze_control_flow_with_stack,
 };
 pub use eip1967::{
     ProxyAnalysis, ProxyDiagnostic, ProxyDiagnosticCode, ProxyRelationship, ProxyRelationshipKind,

@@ -56,6 +56,12 @@ cargo run -p cli -- decode --bytecode 0x6001600055 --fork cancun
 cargo run -p cli -- cfg --bytecode 0x6001600055 --fork cancun --format markdown
 ```
 
+The CFG command preserves syntactic jump edges and reports stack-proven
+JUMPI-edge feasibility separately. A constant zero condition excludes the
+jump-target edge; a constant nonzero condition excludes fallthrough. Unknown
+conditions retain both possibilities. This is static feasibility analysis,
+not proof that a path executes on-chain.
+
 ## Runtime bytecode and build verification
 
 The compiler API records a Keccak-256 commitment to each source's UTF-8 bytes;

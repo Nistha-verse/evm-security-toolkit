@@ -6,3 +6,4 @@ edition = "2024"
 [dependencies]
 evm-core = { path = "../core" }
 serde.workspace = true
+thiserror.workspace = true

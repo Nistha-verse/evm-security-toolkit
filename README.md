@@ -95,6 +95,22 @@ slots are not evidence that an address is not a proxy. Simultaneously non-zero
 implementation and beacon slots are reported as conflicting without choosing
 one.
 
+## EVM bytecode decoding
+
+The `engine::decode` API decodes legacy EVM bytecode through Cancun. It records
+program counters, opcode metadata, fork availability, undefined bytes, and
+PUSH immediate data. PUSH0 is available from Shanghai; fork-introduced
+instructions are retained but marked unavailable when decoding for an earlier
+fork. The Merge changes opcode `0x44`'s meaning from `DIFFICULTY` to
+`PREVRANDAO`, without changing its availability.
+
+Legacy EVM execution zero-pads missing bytes at the end of a truncated PUSH
+instruction. The decoder follows that behavior and marks the instruction as
+truncated instead of treating valid legacy bytecode as malformed. This stage
+does not build basic blocks, determine reachability, resolve jumps, or infer
+proxy dispatch; decoded opcode presence alone is not evidence that an
+instruction executes.
+
 ## Project and compiler behavior
 
 The public `project::discover_project` API discovers generic Solidity trees,

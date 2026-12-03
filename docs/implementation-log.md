@@ -245,4 +245,4 @@ results are recorded in the milestone reports.
   five focused fixture runs passed, and three repeated compiler-crate test
   runs passed. The intermittent failure was not reproduced, so it remains a
   validation caveat rather than a claimed fixed production defect.
-- Stage 12 changes and final commit details are recorded below after commit.
+- Commit: `5390559` (`Harden input limits and provenance checks`).

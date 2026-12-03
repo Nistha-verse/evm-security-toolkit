@@ -193,4 +193,4 @@ results are recorded in the milestone reports.
   the existing compiler malformed-output fixture when tests ran in parallel;
   that test passed in isolation and the complete suite passed with
   `RUST_TEST_THREADS=1 cargo test --workspace` (143 tests).
-- Commit: pending.
+- Commit: `94c1641` (`Add security drift analysis`).

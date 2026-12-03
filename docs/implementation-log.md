@@ -120,3 +120,26 @@ results are recorded in the milestone reports.
 - Tests cover changed source commitments, exact runtime matches and
   mismatches, link/immutable masking, malformed ranges, and reproducible
   compilation against a real local `solc` when available.
+- Commit: `89cd99c` (`Verify deployed runtime against audited builds`).
+
+### Stage 8 — Security-aware snapshot diffs
+
+- Added `engine::compare_snapshots` for validated snapshots on the same chain
+  with pinned, strictly increasing block numbers. It compares runtime code,
+  captured storage values, proxy/dependency/authority relationships, and
+  build-verification records.
+- Missing code, storage, and build-verification observations are represented
+  as unresolved coverage changes; absence is not interpreted as code removal,
+  storage clearing, or a failed verification. Changes include any available
+  evidence references and distinguish direct chain observations, static
+  candidates, validation outputs, and unresolved results.
+- Added compiler-evidence-gated storage-layout comparison. It marks
+  malformed or incomplete compiler data inconclusive and identifies removed
+  or moved entries, type changes, overlaps, and non-appended additions.
+  Appending storage and source-level renames can remain compatible when
+  positions and types are preserved. Compatibility is not a proof of semantic
+  equivalence or upgrade safety.
+- Tests cover runtime, storage, relationship, build-verification, and
+  storage-layout changes; missing evidence and observations; malformed
+  layouts; invalid and duplicate layout inputs; and chain/block constraints.
+- Commit and final validation results: pending.

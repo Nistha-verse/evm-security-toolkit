@@ -142,6 +142,27 @@ run; it does not prove execution. The collector reports dependency coverage as
 unavailable until that analysis is applied, and authority coverage remains
 partial until the authority-analysis milestone.
 
+## Snapshot comparison and storage-layout changes
+
+The `engine::compare_snapshots` API compares validated, block-pinned snapshots
+from the same chain, with a strictly increasing block number. It reports
+runtime-code identity, captured storage values, proxy/dependency/authority
+relationships, and recorded build-verification changes. Missing observations
+are reported as unresolved coverage changes rather than interpreted as code
+removal, cleared storage, or failed verification. Changes include any
+available evidence references and a provenance-aware confidence label; changes
+are not labeled vulnerabilities or exploitability findings.
+
+Compiler storage layouts can be supplied separately through
+`SnapshotStorageLayouts`. Each layout comparison requires compiler-artifact
+evidence in its corresponding snapshot. Missing provenance, malformed compiler
+output, recursive or incomplete type descriptions, and layouts supplied for
+only one side produce an inconclusive assessment. The compatibility check
+detects moved or removed entries, changed types, overlapping entries, and
+insertions before prior storage; appended entries and source-level renames
+remain compatible when their storage positions and types are unchanged. This
+is a layout comparison, not a proof of semantic equivalence or upgrade safety.
+
 ## EVM bytecode decoding
 
 The `engine::decode` API decodes legacy EVM bytecode through Cancun. It records

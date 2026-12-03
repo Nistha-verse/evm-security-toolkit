@@ -9,7 +9,8 @@ use crate::observation::{
     AddressCodeObservation, DeployedContractObservation, ReadOnlyCallObservation,
 };
 
-pub const PROTOCOL_SNAPSHOT_SCHEMA_VERSION: u16 = 1;
+const LEGACY_PROTOCOL_SNAPSHOT_SCHEMA_VERSION: u16 = 1;
+pub const PROTOCOL_SNAPSHOT_SCHEMA_VERSION: u16 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,6 +42,24 @@ pub struct SnapshotRelationship {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotVerificationStatus {
+    Match,
+    Mismatch,
+    Inconclusive,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildVerificationRecord {
+    pub address: String,
+    pub audited_build_id: String,
+    pub observed_runtime_keccak256: Option<String>,
+    pub status: SnapshotVerificationStatus,
+    pub evidence_refs: Vec<String>,
+    pub limitations: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolSnapshot {
     pub schema_version: u16,
@@ -52,6 +71,8 @@ pub struct ProtocolSnapshot {
     pub relationships: Vec<SnapshotRelationship>,
     pub evidence: Vec<Evidence>,
     pub coverage: AnalysisCoverage,
+    #[serde(default)]
+    pub build_verifications: Vec<BuildVerificationRecord>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +89,9 @@ pub enum SnapshotValidationError {
     InvalidRelationshipSource,
     DuplicateEvidenceId,
     MissingRelationshipEvidence,
+    InvalidBuildVerification,
+    DuplicateBuildVerification,
+    MissingBuildVerificationEvidence,
 }
 
 impl std::fmt::Display for SnapshotValidationError {
@@ -93,6 +117,15 @@ impl std::fmt::Display for SnapshotValidationError {
             Self::MissingRelationshipEvidence => {
                 "snapshot relationship references missing evidence"
             }
+            Self::InvalidBuildVerification => {
+                "snapshot build verification does not match an observed contract"
+            }
+            Self::DuplicateBuildVerification => {
+                "snapshot contains duplicate build verification records"
+            }
+            Self::MissingBuildVerificationEvidence => {
+                "snapshot build verification references missing or non-validation evidence"
+            }
         };
         formatter.write_str(message)
     }
@@ -102,7 +135,12 @@ impl std::error::Error for SnapshotValidationError {}
 
 impl ProtocolSnapshot {
     pub fn validate(&self) -> Result<(), SnapshotValidationError> {
-        if self.schema_version != PROTOCOL_SNAPSHOT_SCHEMA_VERSION {
+        if !matches!(
+            self.schema_version,
+            LEGACY_PROTOCOL_SNAPSHOT_SCHEMA_VERSION | PROTOCOL_SNAPSHOT_SCHEMA_VERSION
+        ) || (self.schema_version == LEGACY_PROTOCOL_SNAPSHOT_SCHEMA_VERSION
+            && !self.build_verifications.is_empty())
+        {
             return Err(SnapshotValidationError::UnsupportedSchemaVersion);
         }
         if self.contracts.is_empty() {
@@ -192,6 +230,54 @@ impl ProtocolSnapshot {
                 return Err(SnapshotValidationError::MissingRelationshipEvidence);
             }
         }
+        let mut build_verification_keys = BTreeSet::new();
+        for verification in &self.build_verifications {
+            let Some(address) = normalize_address(&verification.address) else {
+                return Err(SnapshotValidationError::InvalidAddress);
+            };
+            if verification.audited_build_id.trim().is_empty()
+                || !contract_addresses.contains(&address)
+            {
+                return Err(SnapshotValidationError::InvalidBuildVerification);
+            }
+            if let Some(observed_hash) = verification.observed_runtime_keccak256.as_deref() {
+                if !valid_hash(observed_hash) {
+                    return Err(SnapshotValidationError::InvalidBuildVerification);
+                }
+                let account_hash = self
+                    .contracts
+                    .iter()
+                    .find(|contract| {
+                        normalize_address(&contract.address).as_deref() == Some(address.as_str())
+                    })
+                    .and_then(|contract| contract.account.runtime_bytecode_keccak256.as_deref());
+                let related_hash = self
+                    .related_contracts
+                    .iter()
+                    .find(|contract| {
+                        normalize_address(&contract.address).as_deref() == Some(address.as_str())
+                    })
+                    .and_then(|contract| contract.runtime_bytecode_keccak256.as_deref());
+                let observed_code_hash = account_hash.or(related_hash);
+                if observed_code_hash.is_none_or(|hash| !hash.eq_ignore_ascii_case(observed_hash)) {
+                    return Err(SnapshotValidationError::InvalidBuildVerification);
+                }
+            }
+            if !build_verification_keys.insert((address, verification.audited_build_id.as_str())) {
+                return Err(SnapshotValidationError::DuplicateBuildVerification);
+            }
+            if verification.evidence_refs.is_empty()
+                || verification.evidence_refs.iter().any(|reference| {
+                    !self.evidence.iter().any(|evidence| {
+                        evidence.id == *reference
+                            && evidence.origin == crate::evidence::EvidenceOrigin::Validation
+                            && evidence.kind == crate::evidence::EvidenceKind::ValidationResult
+                    })
+                })
+            {
+                return Err(SnapshotValidationError::MissingBuildVerificationEvidence);
+            }
+        }
         Ok(())
     }
 
@@ -257,6 +343,16 @@ impl ProtocolSnapshot {
                 relationship.status as u8,
                 relationship.evidence_refs.clone(),
                 relationship.detail.clone(),
+            )
+        });
+        for verification in &mut self.build_verifications {
+            verification.evidence_refs.sort();
+            verification.evidence_refs.dedup();
+        }
+        self.build_verifications.sort_by_key(|verification| {
+            (
+                verification.address.to_ascii_lowercase(),
+                verification.audited_build_id.clone(),
             )
         });
         self.evidence.sort_by(|left, right| left.id.cmp(&right.id));
@@ -337,6 +433,7 @@ mod tests {
             relationships: Vec::new(),
             evidence: Vec::new(),
             coverage: AnalysisCoverage::default(),
+            build_verifications: Vec::new(),
         }
     }
 
@@ -421,6 +518,71 @@ mod tests {
         assert_eq!(
             value.validate(),
             Err(SnapshotValidationError::MissingRelationshipEvidence)
+        );
+    }
+
+    #[test]
+    fn reads_legacy_snapshot_without_build_verification_records() {
+        let address = "0x0000000000000000000000000000000000000001";
+        let mut legacy = snapshot(vec![contract(
+            address,
+            BlockReference {
+                number: Some(12),
+                hash: Some(BLOCK_HASH.to_owned()),
+            },
+        )]);
+        legacy.schema_version = LEGACY_PROTOCOL_SNAPSHOT_SCHEMA_VERSION;
+        let mut value = serde_json::to_value(legacy).expect("serialize legacy snapshot");
+        value
+            .as_object_mut()
+            .expect("snapshot object")
+            .remove("build_verifications");
+        let restored: ProtocolSnapshot =
+            serde_json::from_value(value).expect("deserialize legacy snapshot");
+        assert!(restored.build_verifications.is_empty());
+        assert_eq!(restored.validate(), Ok(()));
+    }
+
+    #[test]
+    fn validates_build_verification_evidence_and_identity() {
+        let address = "0x0000000000000000000000000000000000000001";
+        let mut value = snapshot(vec![contract(
+            address,
+            BlockReference {
+                number: Some(12),
+                hash: Some(BLOCK_HASH.to_owned()),
+            },
+        )]);
+        value.evidence.push(Evidence {
+            id: "build-verification".to_owned(),
+            kind: crate::evidence::EvidenceKind::ValidationResult,
+            origin: crate::evidence::EvidenceOrigin::Validation,
+            summary: "Build verification was inconclusive.".to_owned(),
+            location: None,
+            data: None,
+        });
+        value.build_verifications.push(BuildVerificationRecord {
+            address: address.to_owned(),
+            audited_build_id: "audit-1".to_owned(),
+            observed_runtime_keccak256: None,
+            status: SnapshotVerificationStatus::Inconclusive,
+            evidence_refs: vec!["build-verification".to_owned()],
+            limitations: vec!["No runtime code was observed.".to_owned()],
+        });
+        assert_eq!(value.validate(), Ok(()));
+
+        value.evidence[0].origin = crate::evidence::EvidenceOrigin::Chain;
+        value.evidence[0].kind = crate::evidence::EvidenceKind::ChainObservation;
+        assert_eq!(
+            value.validate(),
+            Err(SnapshotValidationError::MissingBuildVerificationEvidence)
+        );
+        value.evidence[0].origin = crate::evidence::EvidenceOrigin::Validation;
+        value.evidence[0].kind = crate::evidence::EvidenceKind::ValidationResult;
+        value.build_verifications[0].evidence_refs = vec!["missing".to_owned()];
+        assert_eq!(
+            value.validate(),
+            Err(SnapshotValidationError::MissingBuildVerificationEvidence)
         );
     }
 

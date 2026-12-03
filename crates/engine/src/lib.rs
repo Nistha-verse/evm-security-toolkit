@@ -6,6 +6,7 @@ mod cfg;
 mod eip1967;
 mod proxy_execution;
 mod snapshot_dependencies;
+mod snapshot_diff;
 mod stack;
 
 pub use access::{
@@ -31,6 +32,11 @@ pub use proxy_execution::{
     analyze_proxy_execution,
 };
 pub use snapshot_dependencies::{SnapshotDependencyError, enrich_snapshot_dependencies};
+pub use snapshot_diff::{
+    AddressStorageLayout, SnapshotChange, SnapshotChangeConfidence, SnapshotChangeImpact,
+    SnapshotChangeKind, SnapshotChangeStatus, SnapshotDiff, SnapshotDiffError,
+    SnapshotStorageLayouts, StorageLayoutAssessment, StorageLayoutCompatibility, compare_snapshots,
+};
 pub use stack::{
     AbstractValue, BlockStackState, CreationScheme, EvmWord, InstructionStackState, StackAnalysis,
     StackEffect, StackHeight, StackIssue, StackIssueKind, StorageSpace, SymbolicValue,

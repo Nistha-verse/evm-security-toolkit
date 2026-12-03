@@ -3,7 +3,11 @@ use serde_json::Value;
 use sha3::{Digest, Keccak256};
 use thiserror::Error;
 
-use evm_core::{AccountObservation, BytecodeArtifact, ContractIdentity, ContractInventory};
+use evm_core::{
+    AccountObservation, BuildVerificationRecord, BytecodeArtifact, ContractIdentity,
+    ContractInventory, Evidence, EvidenceKind, EvidenceOrigin, PROTOCOL_SNAPSHOT_SCHEMA_VERSION,
+    ProtocolSnapshot, SnapshotValidationError, SnapshotVerificationStatus,
+};
 use project::Project;
 
 use crate::{CompilerError, InventoryError, Solc, build_inventory};
@@ -69,6 +73,20 @@ pub enum AuditedBuildError {
     ContractNotFound(String),
     #[error("recompiled inventory does not contain contract {0}")]
     RecompiledContractNotFound(String),
+}
+
+#[derive(Debug, Error)]
+pub enum SnapshotBuildVerificationError {
+    #[error(transparent)]
+    InvalidSnapshot(#[from] SnapshotValidationError),
+    #[error(transparent)]
+    Serialization(#[from] serde_json::Error),
+    #[error("contract address {0} is not captured in the snapshot")]
+    ContractNotObserved(String),
+    #[error("build verification evidence ID {0} conflicts with existing evidence")]
+    ConflictingEvidence(String),
+    #[error("a different build verification already exists for this address and build")]
+    ConflictingBuildVerification,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -351,6 +369,130 @@ pub fn assess_audited_build_equivalence(
     })
 }
 
+/// Adds a validation-provenance record to a captured snapshot.
+///
+/// The record is bound to the code hash already observed for the address, when
+/// one exists. Reapplying the same assessment is idempotent.
+pub fn attach_build_verification(
+    snapshot: &mut ProtocolSnapshot,
+    address: &str,
+    audited_build_id: &str,
+    assessment: &AuditedBuildAssessment,
+) -> Result<(), SnapshotBuildVerificationError> {
+    snapshot.validate()?;
+    let Some(normalized_address) = normalize_address(address) else {
+        return Err(SnapshotBuildVerificationError::ContractNotObserved(
+            address.to_owned(),
+        ));
+    };
+    let observed_hash = snapshot
+        .contracts
+        .iter()
+        .find(|contract| {
+            normalize_address(&contract.address).as_deref() == Some(&normalized_address)
+        })
+        .and_then(|contract| contract.account.runtime_bytecode_keccak256.clone())
+        .or_else(|| {
+            snapshot
+                .related_contracts
+                .iter()
+                .find(|contract| {
+                    normalize_address(&contract.address).as_deref() == Some(&normalized_address)
+                })
+                .and_then(|contract| contract.runtime_bytecode_keccak256.clone())
+        });
+    let contract_is_observed = snapshot.contracts.iter().any(|contract| {
+        normalize_address(&contract.address).as_deref() == Some(&normalized_address)
+    }) || snapshot.related_contracts.iter().any(|contract| {
+        normalize_address(&contract.address).as_deref() == Some(&normalized_address)
+    });
+    if !contract_is_observed {
+        return Err(SnapshotBuildVerificationError::ContractNotObserved(
+            address.to_owned(),
+        ));
+    }
+
+    let block_hash = snapshot
+        .block
+        .hash
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let build_digest = hex::encode(Keccak256::digest(audited_build_id.as_bytes()));
+    let evidence_id = format!(
+        "snapshot-build-verification:{}:{}:{}:{build_digest}",
+        snapshot.chain_id, block_hash, normalized_address
+    );
+    let evidence = Evidence {
+        id: evidence_id.clone(),
+        kind: EvidenceKind::ValidationResult,
+        origin: EvidenceOrigin::Validation,
+        summary: format!(
+            "Audited-build equivalence assessment for {} is {:?}.",
+            normalized_address, assessment.status
+        ),
+        location: Some(format!("{normalized_address}@{block_hash}")),
+        data: Some(serde_json::to_string(assessment)?),
+    };
+    if let Some(existing) = snapshot
+        .evidence
+        .iter()
+        .find(|existing| existing.id == evidence_id)
+        && existing != &evidence
+    {
+        return Err(SnapshotBuildVerificationError::ConflictingEvidence(
+            evidence_id,
+        ));
+    }
+
+    let record = BuildVerificationRecord {
+        address: normalized_address,
+        audited_build_id: audited_build_id.to_owned(),
+        observed_runtime_keccak256: observed_hash,
+        status: assessment.status.into(),
+        evidence_refs: vec![evidence_id],
+        limitations: assessment.limitations.clone(),
+    };
+    if let Some(existing) = snapshot.build_verifications.iter().find(|existing| {
+        existing.address.eq_ignore_ascii_case(&record.address)
+            && existing.audited_build_id == record.audited_build_id
+    }) && existing != &record
+    {
+        return Err(SnapshotBuildVerificationError::ConflictingBuildVerification);
+    }
+
+    let mut updated = snapshot.clone();
+    updated.schema_version = PROTOCOL_SNAPSHOT_SCHEMA_VERSION;
+    if !updated.evidence.contains(&evidence) {
+        updated.evidence.push(evidence);
+    }
+    if !updated.build_verifications.contains(&record) {
+        updated.build_verifications.push(record);
+    }
+    updated.canonicalize();
+    updated.validate()?;
+    *snapshot = updated;
+    Ok(())
+}
+
+impl From<VerificationStatus> for SnapshotVerificationStatus {
+    fn from(status: VerificationStatus) -> Self {
+        match status {
+            VerificationStatus::Match => Self::Match,
+            VerificationStatus::Mismatch => Self::Mismatch,
+            VerificationStatus::Inconclusive => Self::Inconclusive,
+        }
+    }
+}
+
+fn normalize_address(address: &str) -> Option<String> {
+    let digits = address
+        .strip_prefix("0x")
+        .or_else(|| address.strip_prefix("0X"))?;
+    (digits.len() == 40 && digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| format!("0x{}", digits.to_ascii_lowercase()))
+}
+
 fn compile_inventory(
     solc: &Solc,
     project: &Project,
@@ -536,8 +678,9 @@ mod tests {
     use super::*;
     use crate::{SolcConfig, normalize_bytecode};
     use evm_core::{
-        AccountExistence, AccountObservation, CompilationUnit, ContractIdentity,
-        ContractSourceLocation, InventoryContract, InventorySettings, InventorySource,
+        AccountExistence, AccountObservation, AnalysisCoverage, BlockReference, CompilationUnit,
+        ContractIdentity, ContractSourceLocation, DeployedContractObservation, InventoryContract,
+        InventorySettings, InventorySource, PROTOCOL_SNAPSHOT_SCHEMA_VERSION, ProtocolSnapshot,
     };
     use project::discover_project;
     use serde_json::{Value, json};
@@ -761,6 +904,77 @@ mod tests {
     }
 
     #[test]
+    fn attaches_build_verification_to_snapshot_idempotently() {
+        let deployed = account("0x6000", true);
+        let block = BlockReference {
+            number: Some(12),
+            hash: Some(format!("0x{}", "aa".repeat(32))),
+        };
+        let mut snapshot = ProtocolSnapshot {
+            schema_version: PROTOCOL_SNAPSHOT_SCHEMA_VERSION,
+            chain_id: 1,
+            block: block.clone(),
+            contracts: vec![DeployedContractObservation {
+                chain_id: 1,
+                address: deployed.address.clone(),
+                block,
+                account: deployed,
+                storage: Vec::new(),
+            }],
+            related_contracts: Vec::new(),
+            beacon_implementation_calls: Vec::new(),
+            relationships: Vec::new(),
+            evidence: Vec::new(),
+            coverage: AnalysisCoverage::default(),
+            build_verifications: Vec::new(),
+        };
+        let assessment = AuditedBuildAssessment {
+            status: VerificationStatus::Inconclusive,
+            build_metadata: BuildMetadataComparison {
+                status: VerificationStatus::Inconclusive,
+                differences: Vec::new(),
+                limitations: vec!["Source commitment unavailable.".to_owned()],
+            },
+            runtime_bytecode: RuntimeBytecodeVerification {
+                hash_comparison: VerificationStatus::Match,
+                exact_bytecode_comparison: VerificationStatus::Match,
+                normalized_template_comparison: VerificationStatus::Match,
+                limitations: Vec::new(),
+            },
+            limitations: vec!["Audit provenance is unauthenticated.".to_owned()],
+        };
+        attach_build_verification(
+            &mut snapshot,
+            "0x0000000000000000000000000000000000000001",
+            "build-1",
+            &assessment,
+        )
+        .expect("attach build assessment");
+        snapshot.validate().expect("validate attached assessment");
+        assert_eq!(
+            snapshot.build_verifications[0].status,
+            SnapshotVerificationStatus::Inconclusive
+        );
+        assert_eq!(
+            snapshot.build_verifications[0].observed_runtime_keccak256,
+            Some(format!(
+                "0x{}",
+                hex::encode(Keccak256::digest(hex::decode("6000").unwrap()))
+            ))
+        );
+
+        let once = snapshot.clone();
+        attach_build_verification(
+            &mut snapshot,
+            "0x0000000000000000000000000000000000000001",
+            "build-1",
+            &assessment,
+        )
+        .expect("reapply build assessment");
+        assert_eq!(snapshot, once);
+    }
+
+    #[test]
     fn reproducibly_compiles_and_assesses_a_real_solc_artifact_when_available() {
         let solc = Solc::new(SolcConfig::new("solc"));
         let Ok(version) = solc.version() else {
@@ -811,5 +1025,45 @@ mod tests {
                 .iter()
                 .any(|limitation| limitation.contains("audit provenance is not authenticated"))
         );
+
+        let block = BlockReference {
+            number: Some(12),
+            hash: Some(format!("0x{}", "aa".repeat(32))),
+        };
+        let mut snapshot = ProtocolSnapshot {
+            schema_version: PROTOCOL_SNAPSHOT_SCHEMA_VERSION,
+            chain_id: 1,
+            block: block.clone(),
+            contracts: vec![DeployedContractObservation {
+                chain_id: 1,
+                address: deployed.address.clone(),
+                block,
+                account: deployed.clone(),
+                storage: Vec::new(),
+            }],
+            related_contracts: Vec::new(),
+            beacon_implementation_calls: Vec::new(),
+            relationships: Vec::new(),
+            evidence: Vec::new(),
+            coverage: AnalysisCoverage::default(),
+            build_verifications: Vec::new(),
+        };
+        attach_build_verification(
+            &mut snapshot,
+            &deployed.address,
+            &audited.compilation_unit.id,
+            &assessment,
+        )
+        .expect("record build verification");
+        snapshot.validate().expect("validate verification record");
+        let once = snapshot.clone();
+        attach_build_verification(
+            &mut snapshot,
+            &deployed.address,
+            &audited.compilation_unit.id,
+            &assessment,
+        )
+        .expect("repeat build verification");
+        assert_eq!(snapshot, once);
     }
 }

@@ -679,18 +679,27 @@ fn snapshot_evidence(
             });
         }
     }
-    for observation in related_contracts
-        .iter()
-        .filter(|observation| observation.code_exists)
-    {
-        evidence.push(snapshot_code_evidence(
-            chain_id,
-            block_hash,
-            &observation.address,
-            &observation.runtime_bytecode,
-            observation.runtime_bytecode_keccak256.as_deref(),
-            &observation.rpc_method,
-        ));
+    for observation in related_contracts {
+        if observation.code_exists {
+            evidence.push(snapshot_code_evidence(
+                chain_id,
+                block_hash,
+                &observation.address,
+                &observation.runtime_bytecode,
+                observation.runtime_bytecode_keccak256.as_deref(),
+                &observation.rpc_method,
+            ));
+        } else {
+            let address = observation.address.to_ascii_lowercase();
+            evidence.push(Evidence {
+                id: format!("snapshot-code:{chain_id}:{block_hash}:{address}:unreported"),
+                kind: EvidenceKind::ChainObservation,
+                origin: EvidenceOrigin::Chain,
+                summary: format!("No runtime bytecode was returned for {address}."),
+                location: Some(observation.rpc_method.clone()),
+                data: Some(observation.runtime_bytecode.clone()),
+            });
+        }
     }
     for call in beacon_calls {
         let data = match &call.result {

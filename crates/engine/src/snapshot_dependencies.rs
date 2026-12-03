@@ -341,6 +341,7 @@ mod tests {
                 Vec::new()
             },
             coverage: AnalysisCoverage::default(),
+            build_verifications: Vec::new(),
         }
     }
 

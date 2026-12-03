@@ -24,6 +24,7 @@ pub use observation::{
     StorageObservationOrigin, StorageSlotObservation,
 };
 pub use snapshot::{
-    PROTOCOL_SNAPSHOT_SCHEMA_VERSION, ProtocolSnapshot, SnapshotRelationship,
-    SnapshotRelationshipKind, SnapshotRelationshipStatus, SnapshotValidationError,
+    BuildVerificationRecord, PROTOCOL_SNAPSHOT_SCHEMA_VERSION, ProtocolSnapshot,
+    SnapshotRelationship, SnapshotRelationshipKind, SnapshotRelationshipStatus,
+    SnapshotValidationError, SnapshotVerificationStatus,
 };

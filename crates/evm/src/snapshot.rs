@@ -144,6 +144,7 @@ impl Inspector {
                 &request.block,
                 BlockSelection::Number(_) | BlockSelection::Hash(_)
             )),
+            build_verifications: Vec::new(),
         };
         snapshot.canonicalize();
         snapshot.validate()?;

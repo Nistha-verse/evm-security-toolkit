@@ -5,6 +5,7 @@ pub mod evidence;
 pub mod finding;
 pub mod inventory;
 pub mod observation;
+pub mod snapshot;
 
 pub use analysis::{AnalysisMetadata, AnalysisResult};
 pub use contract::{BlockReference, ContractCode, ContractId, ContractOrigin, ContractRecord};
@@ -21,4 +22,8 @@ pub use observation::{
     EIP1967_ADMIN_SLOT, EIP1967_BEACON_SLOT, EIP1967_IMPLEMENTATION_SLOT,
     Eip1967TargetObservations, ReadOnlyCallFailure, ReadOnlyCallObservation, ReadOnlyCallResult,
     StorageObservationOrigin, StorageSlotObservation,
+};
+pub use snapshot::{
+    PROTOCOL_SNAPSHOT_SCHEMA_VERSION, ProtocolSnapshot, SnapshotRelationship,
+    SnapshotRelationshipKind, SnapshotRelationshipStatus, SnapshotValidationError,
 };

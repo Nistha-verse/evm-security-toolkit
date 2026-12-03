@@ -75,3 +75,29 @@ results are recorded in the milestone reports.
   not EVM execution or general symbolic execution. Account code identity and
   pinned slot observations are correlated only when their identity, block,
   code-existence data, and any supplied runtime code hash are consistent.
+- Commit: `4090a28` (`Reconstruct proxy execution paths`).
+
+### Stage 6 — Historical temporal snapshots
+
+- Added serializable schema-versioned `ProtocolSnapshot` and evidence-backed
+  relationship records. Validation requires one chain, a pinned block number
+  and hash, matching account identities, unique root contracts, and valid
+  relationship evidence references. Canonicalization stabilizes collection
+  order before JSON serialization.
+- Added `Inspector::inspect_snapshot` and explicit block-hash selection.
+  The collector resolves the requested block once, then pins every additional
+  account and related-code query to that hash. Missing historical blocks fail;
+  no query falls back to latest state.
+- Captures account/code hashes, requested and EIP-1967 storage, related code,
+  beacon `implementation()` calls, provenance, and direct slot/call
+  observations. An observed admin-slot address is not treated as effective
+  authority. `engine::enrich_snapshot_dependencies` adds fork-aware static
+  call-target candidates and unresolved call records for captured root and
+  related-contract bytecode; dependency coverage stays unavailable until run,
+  while effective authority remains partial.
+- Tests cover schema validation, duplicate identities, stable serialization,
+  explicit historical number/hash equivalence, unresolved block hashes,
+  snapshot size limits, static/unknown/unreachable dependencies, related-code
+  analysis, conflicting bytecode observations, malformed bytecode, and hash
+  mismatches. Snapshot data is evidence, not proof of proxy execution,
+  dependency completeness, or authority.

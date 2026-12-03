@@ -4,7 +4,7 @@
 //! reads to its canonical hash. It performs no signing, transaction, or state
 //! modification operations.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::{Future, IntoFuture};
 use std::str::FromStr;
 use std::time::Duration;
@@ -14,16 +14,23 @@ use alloy::primitives::{Address, Bytes, U256, keccak256};
 use alloy::providers::{Provider, ProviderBuilder};
 use alloy::rpc::types::TransactionRequest;
 use evm_core::{
-    AccountExistence, AccountObservation, AddressCodeObservation, BlockReference,
-    DeployedContractObservation, EIP1967_ADMIN_SLOT, EIP1967_BEACON_SLOT,
-    EIP1967_IMPLEMENTATION_SLOT, Eip1967TargetObservations, ReadOnlyCallFailure,
-    ReadOnlyCallObservation, ReadOnlyCallResult, StorageObservationOrigin, StorageSlotObservation,
+    AccountExistence, AccountObservation, AddressCodeObservation, AnalysisCoverage, BlockReference,
+    Capability, CapabilityStatus, DeployedContractObservation, EIP1967_ADMIN_SLOT,
+    EIP1967_BEACON_SLOT, EIP1967_IMPLEMENTATION_SLOT, Eip1967TargetObservations, Evidence,
+    EvidenceKind, EvidenceOrigin, ReadOnlyCallFailure, ReadOnlyCallObservation, ReadOnlyCallResult,
+    SnapshotRelationship, SnapshotRelationshipKind, SnapshotRelationshipStatus,
+    SnapshotValidationError, StorageObservationOrigin, StorageSlotObservation,
 };
 use thiserror::Error;
 use url::Url;
 
+mod snapshot;
+pub use snapshot::SnapshotRequest;
+
 const MAX_STORAGE_SLOTS: usize = 128;
 const MAX_PROXY_TARGETS: usize = 64;
+const MAX_SNAPSHOT_CONTRACTS: usize = 64;
+const MAX_SNAPSHOT_STORAGE_READS: usize = 512;
 const BEACON_IMPLEMENTATION_SELECTOR: [u8; 4] = [0x5c, 0x60, 0xda, 0x1b];
 
 #[derive(Debug, Clone)]
@@ -51,10 +58,11 @@ impl InspectionConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlockSelection {
     Latest,
     Number(u64),
+    Hash(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,16 +106,26 @@ pub enum InspectionError {
     ChainIdMismatch { expected: u64, actual: u64 },
     #[error("requested block is unavailable")]
     BlockUnavailable,
+    #[error("invalid block hash; expected 32 bytes of hexadecimal data")]
+    InvalidBlockHash,
     #[error("block response omitted its number or hash")]
     IncompleteBlockResponse,
     #[error("the inspection observation is not pinned to a block number and hash")]
     UnpinnedObservation,
-    #[error("the supplied block number does not match the block hash")]
+    #[error("the RPC returned a block that does not match the requested block identity")]
     ObservationBlockMismatch,
     #[error("the RPC chain ID does not match the supplied observation")]
     ObservationChainMismatch { observed: u64, actual: u64 },
     #[error("requested {requested} proxy targets, exceeding the limit of {maximum}")]
     TooManyProxyTargets { requested: usize, maximum: usize },
+    #[error("a protocol snapshot must include at least one contract address")]
+    EmptySnapshot,
+    #[error("requested {requested} contracts, exceeding the snapshot limit of {maximum}")]
+    TooManySnapshotContracts { requested: usize, maximum: usize },
+    #[error("requested {requested} snapshot storage reads, exceeding the limit of {maximum}")]
+    TooManySnapshotStorageReads { requested: usize, maximum: usize },
+    #[error(transparent)]
+    InvalidSnapshot(#[from] SnapshotValidationError),
 }
 
 #[derive(Debug, Clone)]
@@ -147,16 +165,49 @@ impl Inspector {
                 actual: chain_id,
             });
         }
-        let tag = match request.block {
-            BlockSelection::Latest => BlockNumberOrTag::Latest,
-            BlockSelection::Number(number) => BlockNumberOrTag::Number(number),
-        };
-        let block = rpc(
-            &self.config,
-            "eth_getBlockByNumber",
-            provider.get_block_by_number(tag).into_future(),
-        )
-        .await?
+        let block = match &request.block {
+            BlockSelection::Latest => {
+                rpc(
+                    &self.config,
+                    "eth_getBlockByNumber",
+                    provider
+                        .get_block_by_number(BlockNumberOrTag::Latest)
+                        .into_future(),
+                )
+                .await?
+            }
+            BlockSelection::Number(number) => {
+                let block = rpc(
+                    &self.config,
+                    "eth_getBlockByNumber",
+                    provider
+                        .get_block_by_number(BlockNumberOrTag::Number(*number))
+                        .into_future(),
+                )
+                .await?;
+                if block
+                    .as_ref()
+                    .is_some_and(|block| block.number() != *number)
+                {
+                    return Err(InspectionError::ObservationBlockMismatch);
+                }
+                block
+            }
+            BlockSelection::Hash(hash) => {
+                let hash = alloy::primitives::B256::from_str(hash)
+                    .map_err(|_| InspectionError::InvalidBlockHash)?;
+                let block = rpc(
+                    &self.config,
+                    "eth_getBlockByHash",
+                    provider.get_block_by_hash(hash).into_future(),
+                )
+                .await?;
+                if block.as_ref().is_some_and(|block| block.hash() != hash) {
+                    return Err(InspectionError::ObservationBlockMismatch);
+                }
+                block
+            }
+        }
         .ok_or(InspectionError::BlockUnavailable)?;
         let block_number = block.number();
         let block_hash = block.hash();
@@ -427,6 +478,349 @@ fn unique_validated_addresses(addresses: &[String]) -> Result<Vec<Address>, Insp
     Ok(parsed)
 }
 
+fn snapshot_related_targets(proxy: &DeployedContractObservation) -> (Vec<String>, Vec<String>) {
+    let mut address_targets = BTreeSet::new();
+    let mut beacon_targets = BTreeSet::new();
+    for observation in &proxy.storage {
+        let is_implementation = observation
+            .slot
+            .eq_ignore_ascii_case(EIP1967_IMPLEMENTATION_SLOT);
+        let is_admin = observation.slot.eq_ignore_ascii_case(EIP1967_ADMIN_SLOT);
+        let is_beacon = observation.slot.eq_ignore_ascii_case(EIP1967_BEACON_SLOT);
+        if !(is_implementation || is_admin || is_beacon) {
+            continue;
+        }
+        let Some(address) = decode_canonical_nonzero_address(&observation.value) else {
+            continue;
+        };
+        let address = address.to_string();
+        address_targets.insert(address.clone());
+        if is_beacon {
+            beacon_targets.insert(address);
+        }
+    }
+    (
+        address_targets.into_iter().collect(),
+        beacon_targets.into_iter().collect(),
+    )
+}
+
+fn snapshot_relationships(
+    contracts: &[DeployedContractObservation],
+    beacon_calls: &[ReadOnlyCallObservation],
+) -> Vec<SnapshotRelationship> {
+    let mut relationships = Vec::new();
+    for contract in contracts {
+        for (slot, kind, relationship_name) in [
+            (
+                EIP1967_IMPLEMENTATION_SLOT,
+                SnapshotRelationshipKind::ImplementationSlot,
+                "EIP-1967 implementation slot",
+            ),
+            (
+                EIP1967_BEACON_SLOT,
+                SnapshotRelationshipKind::BeaconSlot,
+                "EIP-1967 beacon slot",
+            ),
+            (
+                EIP1967_ADMIN_SLOT,
+                SnapshotRelationshipKind::AdminSlot,
+                "EIP-1967 admin slot",
+            ),
+        ] {
+            let Some(observation) = contract
+                .storage
+                .iter()
+                .find(|observation| observation.slot.eq_ignore_ascii_case(slot))
+            else {
+                continue;
+            };
+            let target = decode_canonical_nonzero_address(&observation.value);
+            relationships.push(SnapshotRelationship {
+                source_address: contract.address.clone(),
+                target_address: target.map(|address| address.to_string()),
+                kind,
+                status: if target.is_some() {
+                    SnapshotRelationshipStatus::Observed
+                } else {
+                    SnapshotRelationshipStatus::Unresolved
+                },
+                evidence_refs: vec![snapshot_storage_evidence_id(
+                    contract.chain_id,
+                    contract.block.hash.as_deref().unwrap_or_default(),
+                    &contract.address,
+                    &observation.slot,
+                )],
+                detail: if target.is_some() {
+                    format!(
+                        "A non-zero address was observed in the {relationship_name}; this does not establish effective dispatch or authority."
+                    )
+                } else {
+                    format!(
+                        "No canonical non-zero address was established from the {relationship_name}."
+                    )
+                },
+            });
+        }
+    }
+
+    let mut observed_beacons = BTreeSet::new();
+    for call in beacon_calls {
+        observed_beacons.insert(call.to.to_ascii_lowercase());
+        let target = match &call.result {
+            ReadOnlyCallResult::Returned { return_data } => {
+                decode_canonical_nonzero_address(return_data)
+            }
+            ReadOnlyCallResult::Failed { .. } => None,
+        };
+        relationships.push(SnapshotRelationship {
+            source_address: call.to.clone(),
+            target_address: target.map(|address| address.to_string()),
+            kind: SnapshotRelationshipKind::BeaconImplementation,
+            status: if target.is_some() {
+                SnapshotRelationshipStatus::Observed
+            } else {
+                SnapshotRelationshipStatus::Unresolved
+            },
+            evidence_refs: vec![snapshot_call_evidence_id(
+                call.chain_id,
+                call.block.hash.as_deref().unwrap_or_default(),
+                &call.to,
+                &call.input,
+            )],
+            detail: if target.is_some() {
+                "The pinned implementation() eth_call returned a canonical non-zero address; proxy dispatch to that result is not established."
+                    .to_owned()
+            } else {
+                "The pinned beacon implementation() call failed or returned no canonical non-zero address."
+                    .to_owned()
+            },
+        });
+    }
+    for contract in contracts {
+        for observation in &contract.storage {
+            if !observation.slot.eq_ignore_ascii_case(EIP1967_BEACON_SLOT) {
+                continue;
+            }
+            let Some(beacon) = decode_canonical_nonzero_address(&observation.value) else {
+                continue;
+            };
+            let beacon = beacon.to_string();
+            if !observed_beacons.contains(&beacon.to_ascii_lowercase()) {
+                relationships.push(SnapshotRelationship {
+                    source_address: beacon.clone(),
+                    target_address: None,
+                    kind: SnapshotRelationshipKind::BeaconImplementation,
+                    status: SnapshotRelationshipStatus::Unresolved,
+                    evidence_refs: vec![snapshot_storage_evidence_id(
+                        contract.chain_id,
+                        contract.block.hash.as_deref().unwrap_or_default(),
+                        &contract.address,
+                        &observation.slot,
+                    )],
+                    detail: "No pinned implementation() call result was observed for this beacon."
+                        .to_owned(),
+                });
+            }
+        }
+    }
+    relationships
+}
+
+fn snapshot_evidence(
+    chain_id: u64,
+    block_hash: &str,
+    contracts: &[DeployedContractObservation],
+    related_contracts: &[AddressCodeObservation],
+    beacon_calls: &[ReadOnlyCallObservation],
+) -> Vec<Evidence> {
+    let mut evidence = Vec::new();
+    for contract in contracts {
+        let address = contract.address.to_ascii_lowercase();
+        evidence.push(Evidence {
+            id: snapshot_account_evidence_id(chain_id, block_hash, &address),
+            kind: EvidenceKind::ChainObservation,
+            origin: EvidenceOrigin::Chain,
+            summary: format!(
+                "Account observation at the pinned block: nonce {}, balance {} wei, code exists {}.",
+                contract.account.nonce,
+                contract.account.balance_wei,
+                contract.account.code_exists
+            ),
+            location: Some(address.clone()),
+            data: None,
+        });
+        if contract.account.code_exists {
+            evidence.push(snapshot_code_evidence(
+                chain_id,
+                block_hash,
+                &contract.account.address,
+                &contract.account.runtime_bytecode,
+                contract.account.runtime_bytecode_keccak256.as_deref(),
+                &contract.account.code_rpc_method,
+            ));
+        }
+        for storage in &contract.storage {
+            evidence.push(Evidence {
+                id: snapshot_storage_evidence_id(
+                    chain_id,
+                    block_hash,
+                    &contract.address,
+                    &storage.slot,
+                ),
+                kind: EvidenceKind::ChainObservation,
+                origin: EvidenceOrigin::Chain,
+                summary: format!(
+                    "Storage value observed at {} for slot {} using {}.",
+                    contract.address, storage.slot, storage.rpc_method
+                ),
+                location: Some(format!("{}#{}", contract.address, storage.slot)),
+                data: Some(storage.value.clone()),
+            });
+        }
+    }
+    for observation in related_contracts
+        .iter()
+        .filter(|observation| observation.code_exists)
+    {
+        evidence.push(snapshot_code_evidence(
+            chain_id,
+            block_hash,
+            &observation.address,
+            &observation.runtime_bytecode,
+            observation.runtime_bytecode_keccak256.as_deref(),
+            &observation.rpc_method,
+        ));
+    }
+    for call in beacon_calls {
+        let data = match &call.result {
+            ReadOnlyCallResult::Returned { return_data } => return_data.clone(),
+            ReadOnlyCallResult::Failed { reason } => format!("{reason:?}"),
+        };
+        evidence.push(Evidence {
+            id: snapshot_call_evidence_id(chain_id, block_hash, &call.to, &call.input),
+            kind: EvidenceKind::ChainObservation,
+            origin: EvidenceOrigin::Chain,
+            summary: format!(
+                "Read-only beacon implementation() call at the pinned block via {}.",
+                call.rpc_method
+            ),
+            location: Some(format!("{}#{}", call.to, call.input)),
+            data: Some(data),
+        });
+    }
+    evidence.sort_by(|left, right| left.id.cmp(&right.id));
+    evidence.dedup();
+    evidence
+}
+
+fn snapshot_code_evidence(
+    chain_id: u64,
+    block_hash: &str,
+    address: &str,
+    bytecode: &str,
+    code_hash: Option<&str>,
+    rpc_method: &str,
+) -> Evidence {
+    let address = address.to_ascii_lowercase();
+    let code_hash = code_hash.unwrap_or("unreported");
+    Evidence {
+        id: format!("snapshot-code:{chain_id}:{block_hash}:{address}:{code_hash}"),
+        kind: EvidenceKind::Bytecode,
+        origin: EvidenceOrigin::Chain,
+        summary: format!("Runtime bytecode observed at {address}; Keccak-256 {code_hash}."),
+        location: Some(rpc_method.to_owned()),
+        data: Some(bytecode.to_owned()),
+    }
+}
+
+fn snapshot_account_evidence_id(chain_id: u64, block_hash: &str, address: &str) -> String {
+    format!(
+        "snapshot-account:{chain_id}:{block_hash}:{}",
+        address.to_ascii_lowercase()
+    )
+}
+
+fn snapshot_storage_evidence_id(
+    chain_id: u64,
+    block_hash: &str,
+    address: &str,
+    slot: &str,
+) -> String {
+    format!(
+        "snapshot-storage:{chain_id}:{block_hash}:{}:{}",
+        address.to_ascii_lowercase(),
+        slot.to_ascii_lowercase()
+    )
+}
+
+fn snapshot_call_evidence_id(
+    chain_id: u64,
+    block_hash: &str,
+    address: &str,
+    input: &str,
+) -> String {
+    format!(
+        "snapshot-call:{chain_id}:{block_hash}:{}:{}",
+        address.to_ascii_lowercase(),
+        input.to_ascii_lowercase()
+    )
+}
+
+fn snapshot_coverage(historical: bool) -> AnalysisCoverage {
+    AnalysisCoverage {
+        entries: vec![
+            evm_core::CoverageEntry {
+                capability: Capability::ChainData,
+                status: CapabilityStatus::Available,
+                detail: Some("All captured observations use one verified chain ID and block hash.".to_owned()),
+            },
+            evm_core::CoverageEntry {
+                capability: Capability::SnapshotCollection,
+                status: CapabilityStatus::Available,
+                detail: Some("Account, runtime bytecode, and requested storage were collected; EIP-1967 target and beacon-call observations were captured where present.".to_owned()),
+            },
+            evm_core::CoverageEntry {
+                capability: Capability::HistoricalState,
+                status: if historical {
+                    CapabilityStatus::Available
+                } else {
+                    CapabilityStatus::Unavailable
+                },
+                detail: Some(if historical {
+                    "The caller selected an explicit block number or hash."
+                } else {
+                    "This snapshot resolved Latest; historical state was not explicitly requested."
+                }.to_owned()),
+            },
+            evm_core::CoverageEntry {
+                capability: Capability::DependencyAnalysis,
+                status: CapabilityStatus::Unavailable,
+                detail: Some("Generic contract dependencies are not reconstructed by the RPC snapshot collector.".to_owned()),
+            },
+            evm_core::CoverageEntry {
+                capability: Capability::AuthorityAnalysis,
+                status: CapabilityStatus::Partial,
+                detail: Some("EIP-1967 admin-slot addresses are preserved as raw observations; effective authority is not established.".to_owned()),
+            },
+            evm_core::CoverageEntry {
+                capability: Capability::BytecodeAnalysis,
+                status: CapabilityStatus::Unavailable,
+                detail: Some("Runtime bytecode is captured but not analyzed during snapshot collection.".to_owned()),
+            },
+        ],
+    }
+}
+
+fn same_pinned_block(left: &BlockReference, right: &BlockReference) -> bool {
+    left.number == right.number
+        && left
+            .hash
+            .as_deref()
+            .zip(right.hash.as_deref())
+            .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right))
+}
+
 fn decode_canonical_nonzero_address(word: &str) -> Option<Address> {
     let digits = word
         .strip_prefix("0x")
@@ -558,6 +952,37 @@ mod tests {
         assert!(matches!(
             collect_storage_slots(&request),
             Err(InspectionError::TooManyStorageSlots { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejects_empty_and_oversized_snapshot_requests_without_rpc() {
+        let inspector = Inspector::new(InspectionConfig {
+            rpc_url: "http://127.0.0.1:1".to_owned(),
+            expected_chain_id: None,
+            request_timeout: Duration::from_millis(10),
+        });
+        assert!(matches!(
+            inspector
+                .inspect_snapshot(&SnapshotRequest::new(Vec::new()))
+                .await,
+            Err(InspectionError::EmptySnapshot)
+        ));
+        let addresses = (1..=MAX_SNAPSHOT_CONTRACTS + 1)
+            .map(|address| format!("0x{address:040x}"))
+            .collect();
+        assert!(matches!(
+            inspector
+                .inspect_snapshot(&SnapshotRequest::new(addresses))
+                .await,
+            Err(InspectionError::TooManySnapshotContracts { .. })
+        ));
+        let addresses = (1..=5).map(|address| format!("0x{address:040x}")).collect();
+        let mut request = SnapshotRequest::new(addresses);
+        request.storage_slots = (1..=125).map(|slot| format!("0x{slot:x}")).collect();
+        assert!(matches!(
+            inspector.inspect_snapshot(&request).await,
+            Err(InspectionError::TooManySnapshotStorageReads { .. })
         ));
     }
 
@@ -796,6 +1221,58 @@ mod tests {
             pinned.account.runtime_bytecode,
             result.account.runtime_bytecode
         );
+        let mut snapshot_request =
+            SnapshotRequest::new(vec![contract_address.to_string(), eoa_address.to_string()]);
+        snapshot_request.block =
+            BlockSelection::Number(result.block.number.expect("resolved block number"));
+        snapshot_request.storage_slots = vec!["0x1".to_owned()];
+        let snapshot = inspector
+            .inspect_snapshot(&snapshot_request)
+            .await
+            .expect("collect block-pinned protocol snapshot");
+        snapshot.validate().expect("validate protocol snapshot");
+        assert_eq!(snapshot.chain_id, 31337);
+        assert_eq!(snapshot.block, result.block);
+        assert_eq!(snapshot.contracts.len(), 2);
+        assert!(
+            snapshot
+                .contracts
+                .iter()
+                .all(|contract| contract.block == snapshot.block)
+        );
+        assert!(
+            snapshot
+                .related_contracts
+                .iter()
+                .all(|contract| contract.block == snapshot.block)
+        );
+        assert!(snapshot.relationships.iter().any(|relationship| {
+            relationship.kind == SnapshotRelationshipKind::BeaconSlot
+                && relationship.status == SnapshotRelationshipStatus::Observed
+        }));
+        assert!(snapshot.relationships.iter().any(|relationship| {
+            relationship.kind == SnapshotRelationshipKind::BeaconImplementation
+                && relationship.status == SnapshotRelationshipStatus::Observed
+        }));
+        assert_eq!(
+            snapshot.coverage.status_for(Capability::HistoricalState),
+            Some(CapabilityStatus::Available)
+        );
+
+        let mut hash_pinned_request =
+            SnapshotRequest::new(vec![eoa_address.to_string(), contract_address.to_string()]);
+        hash_pinned_request.block =
+            BlockSelection::Hash(result.block.hash.clone().expect("resolved block hash"));
+        hash_pinned_request.storage_slots = vec!["0x1".to_owned()];
+        let hash_pinned_snapshot = inspector
+            .inspect_snapshot(&hash_pinned_request)
+            .await
+            .expect("collect snapshot at explicit block hash");
+        assert_eq!(
+            serde_json::to_string(&snapshot).expect("serialize numbered snapshot"),
+            serde_json::to_string(&hash_pinned_snapshot).expect("serialize hash-pinned snapshot")
+        );
+
         let nonexistent = inspector
             .inspect(&InspectionRequest::new(
                 "0x0000000000000000000000000000000000009999",
@@ -815,6 +1292,16 @@ mod tests {
         };
         assert!(matches!(
             inspector.inspect(&unavailable).await,
+            Err(InspectionError::BlockUnavailable)
+        ));
+        let unavailable_hash = InspectionRequest {
+            address: contract_address.to_string(),
+            block: BlockSelection::Hash(format!("0x{}", "ff".repeat(32))),
+            storage_slots: Vec::new(),
+            include_erc1967_slots: false,
+        };
+        assert!(matches!(
+            inspector.inspect(&unavailable_hash).await,
             Err(InspectionError::BlockUnavailable)
         ));
         let mismatch = Inspector::new(InspectionConfig {

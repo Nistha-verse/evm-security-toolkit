@@ -1,9 +1,10 @@
 # EVM Security Toolkit
 
 A deterministic Solidity project and deployed-EVM inspection toolkit. The current
-workflows compile discovered Solidity sources with an explicitly selected
+CLI workflows compile discovered Solidity sources with an explicitly selected
 `solc`, build a serializable contract inventory, or collect read-only account
-observations from an HTTP JSON-RPC endpoint. There are no compiler downloads,
+observations from an HTTP JSON-RPC endpoint. The EVM library also exposes
+block-pinned protocol snapshot collection. There are no compiler downloads,
 project-script execution, transaction signing, or transaction broadcasting.
 
 ## Requirements
@@ -94,6 +95,28 @@ unresolved diagnostics rather than successful relationships. Zero or missing
 slots are not evidence that an address is not a proxy. Simultaneously non-zero
 implementation and beacon slots are reported as conflicting without choosing
 one.
+
+## Historical protocol snapshots
+
+The Rust API `Inspector::inspect_snapshot` collects a set of contracts at one
+chain ID and block hash. `SnapshotRequest` accepts `BlockSelection::Number` and
+`BlockSelection::Hash` for explicit historical state, as well as `Latest`.
+After resolving the first account, the collector pins all remaining account,
+storage, related-code, and beacon-call reads to that exact block hash. An
+unavailable explicit block fails; it is never replaced with latest state.
+
+The versioned `ProtocolSnapshot` records account and runtime bytecode
+observations, selected storage (including EIP-1967 slots), related contract
+code, beacon `implementation()` call results, direct slot/call relationships,
+evidence provenance, and analysis coverage. Canonicalization sorts serialized
+collections, and validation rejects mixed chain/block identities or missing
+relationship evidence. EIP-1967 slot values are raw observations: they do not
+prove active proxy dispatch or effective authority. Generic dependencies are
+not inferred by the RPC collector. `engine::enrich_snapshot_dependencies`
+adds fork-aware static call-target candidates and unresolved call records when
+run; it does not prove execution. The collector reports dependency coverage as
+unavailable until that analysis is applied, and authority coverage remains
+partial until the authority-analysis milestone.
 
 ## EVM bytecode decoding
 

@@ -9,7 +9,9 @@ use thiserror::Error;
 
 use crate::access::{CallKind, StorageCallAnalysis, StorageOperation, analyze_storage_and_calls};
 use crate::bytecode::{DecodeError, EvmFork};
-use crate::cfg::{BlockReachability, ControlFlowGraph, analyze_control_flow_hex};
+use crate::cfg::{
+    BlockReachability, ControlFlowGraph, analyze_control_flow_hex, decoded_bytecode_bytes,
+};
 use crate::eip1967::{
     ProxyAnalysis, ProxyRelationshipKind, ProxyRelationshipStatus, reconstruct_eip1967,
 };
@@ -697,18 +699,7 @@ fn runtime_code_evidence(proxy: &DeployedContractObservation, code_hash: &str) -
 }
 
 fn decoded_runtime_code_hash(graph: &ControlFlowGraph) -> String {
-    let bytes = graph
-        .blocks
-        .iter()
-        .flat_map(|block| block.instructions.iter())
-        .flat_map(|instruction| {
-            std::iter::once(instruction.byte()).chain(
-                instruction.immediate_data[..usize::from(instruction.immediate_bytes_present)]
-                    .iter()
-                    .copied(),
-            )
-        })
-        .collect::<Vec<_>>();
+    let bytes = decoded_bytecode_bytes(graph);
     format!("0x{}", hex_lower(&Keccak256::digest(&bytes)))
 }
 

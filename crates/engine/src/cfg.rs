@@ -50,6 +50,21 @@ pub struct ControlFlowGraph {
     pub edges: Vec<ControlFlowEdge>,
 }
 
+pub(super) fn decoded_bytecode_bytes(graph: &ControlFlowGraph) -> Vec<u8> {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.instructions.iter())
+        .flat_map(|instruction| {
+            std::iter::once(instruction.byte()).chain(
+                instruction.immediate_data[..usize::from(instruction.immediate_bytes_present)]
+                    .iter()
+                    .copied(),
+            )
+        })
+        .collect()
+}
+
 /// Builds a conservative control-flow graph from bytecode for one EVM fork.
 ///
 /// Jump destinations are inferred only from an immediately preceding PUSH
